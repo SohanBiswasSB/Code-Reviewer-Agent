@@ -36,6 +36,12 @@ ruff check .                          # line-length 100, target py311
 pylint --jobs=0 .                     # defaults + .pylintrc; check.py blocks on it
 
 uvicorn app.main:app --reload         # the API
+docker compose up -d --wait           # app + Postgres; see docs/DEPLOY.md
+scripts/pg_proof.sh                   # pytest -m needs_postgres against a throwaway Postgres
+scripts/compose_restart_proof.sh      # end-to-end: pause, replace the app, restart Postgres, approve once
+python -m tools.idempotency --tenant <t> --list    # posted actions (G7); --release KEY --reason ...
+python -m app.api_keys add --caller NAME --tenants a,b [--approve a]   # prints the key ONCE
+python -m app.api_keys list | revoke --caller NAME
 python -m jobs.daily_log_review --date YYYY-MM-DD
 python -m jobs.prune_checkpoints --keep-days 30           # dry run by default; --apply to act
 
@@ -246,7 +252,22 @@ Config is env-driven; see `.env.example` for the full annotated set. Key vars:
 `LMSTUDIO_BASE_URL`, `DATABASE_URL`, `RERANKER` (`cross_encoder`|`none`; offline
 callers declare `none`), `ENTAILER` (`lexical`|`cross_encoder`),
 `CRA_GUARD` (`regex`|`null`), `CRA_AUDIT`, `CRA_TRACE`, `CRA_DATA_DIR`,
-`CRA_LLM_RETRIES` (default 2) and `CRA_LLM_RETRY_BACKOFF` (default `5,15` seconds).
+`CRA_LLM_RETRIES` (default 2), `CRA_LLM_RETRY_BACKOFF` (default `5,15` seconds) and
+`CRA_RUN_LOCK_WAIT_S` (default 3600), `CRA_BREAKER_FAILURES` (default 3; 0 disables)
+and `CRA_BREAKER_COOLDOWN_S` (default 60), `CRA_API_KEYS_FILE`, `CRA_API_RATE_PER_MIN`
+(default 30), `CRA_CREDENTIALS` (default `env`), `CRA_NOTIFIER` (`log`|`webhook`) and
+`CRA_NOTIFY_WEBHOOK_URL`.
+
+**The API is authenticated** (G3/G13, 2026-12-10): every /v1 route needs
+`Authorization: Bearer <key>`; keys are stored hashed and each names the tenants it may
+run and approve for. No keys configured = every call 401 -- there is no off switch, by
+design. Per-tenant run quotas live in the surface block (`limits`).
+
+**One run at a time per machine** (T29, `app/run_lock.py`): every entry point that
+computes takes `run_lock(what)` around its model work -- never around a human's
+answer. CLIs wait (saying who holds it), then exit 75; the API answers 503 at once.
+`/approve` checks "still waiting?" and resumes under one hold, so an approval can
+never run twice. A new entry point that calls a model must take it too.
 
 **Model calls retry only TRANSIENT failures** (`adapters/llm_lmstudio.py::with_retry`,
 shared by the embedder): connection errors, timeouts, 5xx, 429, and LM Studio's
@@ -301,7 +322,16 @@ reviews with the same function.
 
 **Every run leaves an audit record, crashes included** (G9, 2026-11-17): `_traced` writes
 outcome `failed`/`interrupted` with the node and guarded error, then re-raises; a CLI
-review left at the gate without a terminal is `abandoned`. Policies are validated at run
+review left at the gate without a terminal is `abandoned`. **Failure edges** (G9,
+2026-12-10): a classified error (Provider/Evidence/Config/StorageError) in
+fetch_evidence..independent_review routes to `audit` as `escalated_on_error` with
+`_error {node, family, message}` -- it can only escalate. Bugs, Ctrl-C,
+PermissionError, resolve_tenant and everything from the gate on still raise. A model
+server that keeps failing opens a **circuit breaker** in `with_retry` (fails fast for
+`CRA_BREAKER_COOLDOWN_S`). **Idempotency** (G7): `execute` checks
+`tools/idempotency.py` after its guard; the same approved action is never posted twice
+(outcome `duplicate`), and a post left in doubt by a crash raises `ActionInDoubt`
+instead of guessing. Policies are validated at run
 start (G11, `schemas/policy.py`). `risky_areas` in a tenant policy now routes (T27,
 union with the surface defaults).
 
@@ -389,7 +419,7 @@ this is a snapshot, not a guarantee.
 **Repo:** branch `ID_SB_Ongoing_Development_Branch` on
 `github.com/SohanBiswasSB/Code-Reviewer-Agent` (private). Re-run and confirmed on this Mac
 on 2026-11-16: **ruff clean · 313 tests pass (both normally and under
-`LANGGRAPH_STRICT_MSGPACK=true`) · 54/54 gates pass**, on Python 3.14.7 with langgraph
+`LANGGRAPH_STRICT_MSGPACK=true`) · 54/54 gates pass** (58/58 since G7, 2026-12-10), on Python 3.14.7 with langgraph
 1.2.11, pydantic 2.13.5, fastapi 0.141.1. Core deps are now pinned in `requirements.txt`.
 
 **T15 is closed, and the fix was registration — not a version pin.** An earlier note in
@@ -413,7 +443,7 @@ Both suites are green, so CI should pass.
   MilesOne (2026-11-17: 1,196 files, 15,306 chunks, 2,610 values redacted, 698 s --
   indexed **whole**, `Miscellaneous/` included, as the user chose; DECISIONS §8).
   `project_a`/`project_b` remain placeholders with no repo.
-- The Postgres checkpointer path is unverified — there is no Postgres on this machine.
+- The Postgres checkpointer is PROVEN (2026-12-10, T31: `scripts/pg_proof.sh`, `scripts/compose_restart_proof.sh`); the saver uses a checked pool because a single connection never recovered from a database restart.
 - `.env.example` was ignored by `.gitignore`'s `.env.*` while `TODO.md` called it done.
   Decided 2026-11-16: the ignore was wrong -- it holds names and defaults, no values --
   so `.gitignore` now has `!.env.example`, and the file was brought up to date.
@@ -494,6 +524,7 @@ force. Fetch the real history and reset onto it instead.
 - `docs/MULTI_TENANT.md` — how a codebase plugs in
 - `docs/MILESONE_ADAPTATION.md` — the two concrete surfaces
 - `docs/DATA_STORAGE.md` — audit records, reports, trust boundary
+- `docs/DEPLOY.md` — Dockerfile + compose (app, Postgres, monitor, one-shot jobs), proofs, backups
 - `docs/DECISIONS.md` — cross-machine handoff: machine specs, model downloads, what
   was decided and why, things discovered the hard way. **Start here on a fresh clone.**
 - `TODO.md` — code-level worklist (T1–T28), each with a "done when"

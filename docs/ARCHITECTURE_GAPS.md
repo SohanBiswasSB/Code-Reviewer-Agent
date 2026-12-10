@@ -26,6 +26,16 @@ the tenant. Any caller could run any tenant against any repo, with one blast-rad
 **Fix:** a `CredentialProvider` port that resolves a **secret ref** from `policy.codebase`
 (never a raw token in config); authenticate the caller and authorize caller→tenant on `/run`.
 *(port added; `/run` now enforces `enabled_surfaces`.)*
+**DONE 2026-12-10.** Every /v1 route needs `Authorization: Bearer <key>` (`/healthz`
+open). Keys are stored as sha256 only in `CRA_API_KEYS_FILE` (default
+`<CRA_DATA_DIR>/api_keys.json`), managed with `python -m app.api_keys add|list|revoke`;
+no keys = every call 401, with no off switch. Each key names the tenants it may run
+and, separately, approve for: `/run` checks the body's tenant, `/approve` and
+`/runs/{id}` the paused run's own tenant (403). `requested_by` / `decided_by` reach
+the audit record. Credentials: the `env` CredentialProvider resolves
+`codebase.credentials.<kind> = "env:NAME"` (the policy schema refuses a raw token);
+the approver's token still wins. Still: TLS in front (bearer keys travel in headers),
+and the GitHub OAuth callback for approver tokens is not built.
 
 ### G4. Log surface can't feed raw logs to an LLM  → detectors not wired
 A day of logs is ~2M lines. The `Detector` port exists but nothing uses it. Without a
@@ -51,6 +61,15 @@ approver identity, action result). *(port added.)*
 Re-running code review on the same PR, or the daily job twice, re-posts comments / re-emits
 reports. `execute` posts verbatim with no "already done" guard.
 **Fix:** idempotency key = (tenant, surface, target, content-hash); check before `execute`.
+**DONE 2026-12-10.** `tools/idempotency.py`: key = (tenant, surface, target, sha256 of
+the exact approved action), checked in `execute` AFTER its approval guard and before
+the sink. A key already posted returns the earlier result with `duplicate_of` (audit
+outcome `duplicate`). The ledger (`CRA_DATA_DIR/idempotency/<tenant>.jsonl`) writes
+`pending` before the post, `posted` after, `released` if the sink raised; a key left
+`pending` (a crash mid-post) raises `ActionInDoubt` rather than posting on a guess --
+at worst a missed post a human is told about, never a silent double post. Operator
+CLI: `python -m tools.idempotency --tenant T --list | --release KEY --reason ...`.
+Four gate tasks pin it.
 
 ### G8. Resume can use a *different* prompt/policy than the run started with
 `await_approval` suspends; a human resumes hours later. If the tenant edited prompts/policy
@@ -67,8 +86,15 @@ error captured; retry transient calls with backoff + a circuit breaker.
 2026-11-17 a crashed run is no longer invisible: `app/graph.py::_traced` writes an audit
 record with outcome `failed` (or `interrupted`), naming the node and the guarded error, then
 re-raises -- invariant 9 now holds for crashes. A CLI review left at the gate with no
-terminal is recorded as `abandoned`. Still open: failure EDGES (route to `human_review`
-instead of raising) and a circuit breaker.
+terminal is recorded as `abandoned`.
+**DONE 2026-12-10.** Failure edges: a classified error (`ProviderError`, `EvidenceError`,
+`ConfigError`, `StorageError`) in fetch_evidence .. independent_review routes the run to
+`audit` with `_error {node, family, guarded message}` and outcome `escalated_on_error` --
+an error can only escalate, never reach the gate. Bugs (TypeError, AttributeError...),
+Ctrl-C, PermissionError (incl. quota), resolve_tenant, and everything from the gate on
+still raise and are recorded `failed`/`interrupted`. Circuit breaker in `with_retry`
+(`CRA_BREAKER_FAILURES` / `CRA_BREAKER_COOLDOWN_S`): counts failed calls, fails fast
+while open, one half-open trial after the cooldown.
 
 ### G10. Corrective-RAG loop (#7) has no cap  → infinite-loop / cost risk
 `reject_retrieve_more` re-retrieves; without a max-iteration counter it can loop forever.
@@ -86,12 +112,24 @@ other code (prepush, codebase) are validated by that code.
 
 ## P2 — hardening
 - **G12.** No cost/token budget or per-tenant rate limiting → runaway cost; add budgets + limits.
+  **PARTLY DONE 2026-12-10:** per-tenant `limits.runs_per_hour/day` (in the surface block)
+  enforced in resolve_tenant (`QuotaExceeded` -> 429 + Retry-After), and a per-caller API
+  rate limit (`CRA_API_RATE_PER_MIN`, default 30, per process). Still open: per-run token
+  budgets; a run paused at the gate counts only once answered.
 - **G13.** No human-notification channel (Slack/email) + no approver authZ (who may approve
   for tenant A?) → add a `Notifier` port + approval authorization. *(Notifier port added.)*
+  **DONE 2026-12-10:** a separate approve permission per key, checked against the paused
+  run's tenant; `Notifier` adapters `log` (default, an `approval.requested` activity
+  event) and `webhook` (`CRA_NOTIFY_WEBHOOK_URL`), called at the gate from the API and the
+  CLI; the payload carries no comment text, evidence or tokens.
 - **G14.** Tenant prompts fully replace `_default` (no inheritance) → add `{{include _default}}`
   so tenants write only their delta.
 - **G15.** No prompt/policy cache + reload strategy (fs read per request; edits need a bust).
-- **G16.** Scheduled log job shares web workers → run it as its own RunTask/queue (already the
+  **DONE 2026-12-10:** cached per path by (mtime_ns, size, inode), so an edit is picked up on
+  the next request; unparseable JSON is never cached; an invalid policy is still rejected at
+  run start (G11). Gap: an edit with the same size and inode within one mtime tick.
+- **G16.** (**DONE 2026-12-10**: one-shot compose services under the `jobs` profile, docs/DEPLOY.md)
+  Scheduled log job shares web workers → run it as its own RunTask/queue (already the
   intended run mode; keep them isolated).
 - **G17.** Capability eval (diagnosis quality) still absent — safety-gate suite only.
 

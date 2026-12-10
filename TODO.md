@@ -14,11 +14,13 @@ Re-checked against the code, not only the boxes below.
 - **Closed:** T1–T9, T11, T12, T14–T19, T21–T27 · G1, G2, G4, G5, G6, G8, G11, G14 (by
   T16).
 - **Partly done:** T10 (MilesOne's bar carried over, not measured) · T13 (built, off on
-  measurement) · T20 (few-shot + prompt eval left) · T28 (capture in place) · G9 (no
-  failure edges) · T22 and T3 are closed with a caveat each (see their entries).
-- **Open:** **T29** run lock / one review at a time · **T30** API tests · **T31**
-  deployment packaging · **T32** re-measure the entailment bar · **G3** caller authN/Z
-  (the biggest deployment blocker) · G7 idempotency · G10 · G12 · G13 · G15 · G16 · G17.
+  measurement) · T20 (few-shot + prompt eval left) · T28 (capture in place) · T31
+  (packaging shipped, host profile left) · G12 (token budgets left) · T22 is closed
+  with a caveat (see its entry).
+- **Open:** **T32** re-measure the entailment bar (needs the models) · G10 · G17.
+- **Closed 2026-12-10:** T29 run lock · T30 API tests · G3 caller auth + credentials ·
+  G7 idempotency · G9 failure edges + breaker · G13 approver authZ + notifier · G15
+  policy/prompt cache · G16 one-shot jobs; T3's restart half proven on Postgres.
 - **Stubbed on purpose** (CLAUDE.md "Stubbed deliberately"): the four GitHub network
   calls, the S3 read, `adapters/llm_openai.py`, `jobs/daily_log_review.py`. PR-comment
   mode therefore does not work yet; local review (`var/reviews/`) does.
@@ -70,7 +72,7 @@ entirely, and which is exactly where the first live model failed.
 model-free (`os.environ.setdefault("LLM_PROVIDER", "stub")`) rather than relying
 on "no argument means stub", and `tests/conftest.py` does the same for the unit
 suite -- without which the graph tests silently began making live calls. Verified
-with the server deliberately unreachable: 54/54 gates pass.
+with the server deliberately unreachable: 54/54 gates pass (58/58 since G7, 2026-12-10).
 
 Three tests pin it, and were checked for teeth (putting a stub back inside the
 node fails them): each node must ASK config for a model, `independent_review`
@@ -126,11 +128,10 @@ posts; `resume=False` raises `PermissionError`; `{"approved": True}` posts;
 `/run` returns `awaiting_approval` with the action, reasoning and policy version;
 `/approve` executes or returns `refused`.
 
-**Still open:** durability across a real restart is untested — only MemorySaver
-has been exercised, so the Postgres path is written but unproven. The pause
-surviving a restart is the half of this that matters most, and it is not yet
-demonstrated. (Re-checked 2026-11-17: still true -- there is no Postgres on either
-dev machine. It is the first thing T31's deployment must prove.)
+**Proven 2026-12-10 on Postgres 17** (T31, `tests/test_postgres_checkpointer.py`,
+`scripts/pg_proof.sh`, `scripts/compose_restart_proof.sh`): a run paused in one process
+resumes from a NEW process, executes exactly once, and a second approve is a 409.
+Before that, only MemorySaver had been exercised.
 
 ### T4. Double approval gate `[x]`
 
@@ -912,7 +913,7 @@ marked superseded; and a test or a `make docs-check` grep pins the numbers that
 have now drifted twice (boolean count, gate count, embedding dims) so this cannot
 recur silently.
 
-### T29. Nothing limits how many runs execute at once `[ ]`
+### T29. Nothing limits how many runs execute at once `[x]`
 
 Found 2026-11-17, the hard way. The API's handlers `await graph.ainvoke(...)` and
 LangGraph runs our blocking nodes on a thread pool, so N requests are N concurrent
@@ -933,7 +934,34 @@ calibrate all take it; a second caller waits (saying who holds it) or times out;
 and the `/approve` "still waiting?" check moves inside the lock, with a test that
 two concurrent approvals execute once.
 
-### T30. The FastAPI layer has no tests `[ ]`
+**CLOSED 2026-12-10.** `app/run_lock.py`: `run_lock(what)` holds an exclusive lock
+on `CRA_DATA_DIR/run.lock` through `filelock` (fcntl on POSIX, msvcrt on Windows --
+the library, because a platform-guarded `import msvcrt` is an import error to
+pylint on a Mac). A holder note (`run.lock.json`) names the run for waiters; the
+OS frees the lock if the holder dies, so nothing stale is ever cleared by hand.
+- Taken around model work only: the CLI review around its first invoke and again
+  around the resume, never the prompt; precheck around its invoke; ingest (not
+  `--dry-run`); calibrate (the monitor shows "waiting for the run lock"); API
+  `/v1/run` and `/v1/approve`.
+- The CLIs wait up to `CRA_RUN_LOCK_WAIT_S` (default 3600), printing the holder
+  every minute, then exit 75 naming it (`run_cli`). The API uses `wait_s=0`: a 503
+  envelope naming the holder, with `Retry-After`, never a hung request or a
+  blocked event loop.
+- `/approve` reads the snapshot and resumes under ONE hold: the second of two
+  concurrent approvals gets 503 while the first runs, 409 after.
+  `tests/test_run_lock.py::test_two_concurrent_approvals_resume_the_thread_once`
+  pins it; `test_local_review.py` pins that the lock is free during the prompt.
+- One machine, not a fleet: a lock file coordinates processes sharing one
+  `CRA_DATA_DIR`. A multi-host deployment needs the Postgres-backed queue (T31).
+
+### T30. The FastAPI layer has no tests `[x]`
+
+**CLOSED 2026-12-10.** `tests/test_api.py`, `test_api_keys.py`,
+`test_credentials_and_quotas.py`, `test_notifiers.py` and the API tests in
+`test_run_lock.py` cover every route's success and refusal paths with auth
+(401/403/409/429/503), `/approve` refusing `"yes"`, `1`, `"true"`, `null` and
+`{"approved":"yes"}`, the 409 when not awaiting, the X-Correlation-Id echo (a 401
+included), and end-to-end runs on the real graph through the API.
 
 `app/main.py` is imported by none of the 337 tests and nothing uses `TestClient`.
 `/run`, `/approve` (including the denial and the non-boolean `approved` refusals T3
@@ -945,10 +973,25 @@ it" shape from `demo_multitenant`.
 `/approve` with `"yes"`, `1` and `{"approved": "yes"}` refused, a 409 for a thread
 not awaiting approval, and the `X-Correlation-Id` echo.
 
-### T31. No deployment packaging `[ ]`
+### T31. No deployment packaging `[~]`
 
-There is a `.dockerignore` and no Dockerfile, compose file or deploy doc. The
-target recommended on 2026-11-17: one GPU host (RTX 5090 or DGX Spark) running the
+**2026-12-10: Dockerfile + compose.yaml + docs/DEPLOY.md shipped.** The Postgres
+checkpointer is PROVEN across a real restart (T3's open half): `scripts/pg_proof.sh`
+(needs_postgres, one process per phase, strict msgpack, executes once, prune keeps
+the pending thread) and `scripts/compose_restart_proof.sh` (app container replaced
+and Postgres restarted under the app; approve -> executed, again -> 409). The proof
+found a real `app/deps.py` bug: `from_conn_string`'s single connection never
+recovered after a Postgres restart (every call failed until the app was restarted,
+while /healthz stayed green); it is now a checked `AsyncConnectionPool`. Image
+2.25 GB (CPU torch). Scheduled jobs are one-shot services (compose `jobs` profile,
+G16). **Still open:** a model-server profile for the chosen host (RTX 5090 vs DGX
+Spark); vLLM's structured-output path is unverified; the Postgres-backed review
+queue (today a busy machine is a 503 + Retry-After, T29); public ingress
+(tailnet-only via `tailscale serve` until G3 is reviewed); PR-comment mode (needs
+the stubbed GitHub calls); the monitor service uses host networking (Linux).
+
+Originally: there was a `.dockerignore` and no Dockerfile, compose file or deploy
+doc. The target recommended on 2026-11-17: one GPU host (RTX 5090 or DGX Spark) running the
 model server privately (tailnet), the app as ONE uvicorn worker behind TLS,
 Postgres for checkpoints (required -- invariant 11), a persistent volume for
 `var/`, reviews through a Postgres-backed queue with one consumer (T29), scheduled
@@ -979,19 +1022,20 @@ changed by the user. Run the batch with nothing else using the GPU.
 
 Tracked in full in `docs/ARCHITECTURE_GAPS.md`; listed here so nothing lives in
 only one place: G1 tenant-scoped retrieval `[x]` (T5 + T10) · G2 surface dispatch `[x]`
-(T5) · **G3 per-tenant credentials + caller authN/Z on `/run` `[ ]` -- the biggest
-deployment blocker: any caller may run any tenant** · G4 log
+(T5) · G3 per-tenant credentials + caller authN/Z `[x]` (2026-12-10: bearer keys,
+caller->tenant for run/read/approve, `CredentialProvider`) · G4 log
 detect→aggregate→sample `[x]` · G5 PII/secrets redacted before the provider `[x]` (T12, T25) ·
-G6 AuditSink `[x]` (2026-09-10, docs/DATA_STORAGE.md) · G7 idempotency `[ ]` · G8 pin prompt+policy
+G6 AuditSink `[x]` (2026-09-10, docs/DATA_STORAGE.md) · G7 idempotency `[x]` (2026-12-10, `tools/idempotency.py`) · G8 pin prompt+policy
 version into the checkpoint `[x]` (`_policy_version` / `_prompt_version`, pinned by
-`resolve_tenant`) · G9 failure edges + retry/backoff `[~]` (retries exist; a crashed
-run writes a `failed` audit record since 2026-11-17; no failure EDGES yet) ·
+`resolve_tenant`) · G9 failure edges + retry/backoff `[x]` (2026-12-10: failure edges to `audit` with
+outcome `escalated_on_error`, and a circuit breaker in `with_retry`) ·
 G10 corrective-RAG loop cap `[ ]` (there is no corrective loop yet, so nothing to cap) ·
 G11 policy schema validation `[x]` (gate + router keys, `schemas/policy.py`) ·
-G12 budgets/rate limits `[ ]` · G13 Notifier + approver authZ `[ ]` ·
+G12 budgets/rate limits `[~]` (run quotas + per-caller rate limit; token budgets left) ·
+G13 Notifier + approver authZ `[x]` ·
 G14 prompt inheritance `[x]` (closed by T16: tenant prompts compose onto `_default`, and
-`test_every_tenant_keeps_every_org_guardrail` pins it) · G15 prompt/policy cache `[ ]` ·
-G16 scheduled job isolated from web workers `[ ]` (T31) · G17 capability eval `[ ]`.
+`test_every_tenant_keeps_every_org_guardrail` pins it) · G15 prompt/policy cache `[x]` (2026-12-10, mtime-keyed, `adapters/tenant_fs.py`) ·
+G16 scheduled job isolated from web workers `[x]` (compose `jobs` profile, T31) · G17 capability eval `[ ]`.
 
 ---
 

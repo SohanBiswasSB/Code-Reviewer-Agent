@@ -17,10 +17,14 @@
 #     caught T15, where an unregistered state type comes back from a checkpoint
 #     as a plain dict instead of raising
 #
-# NOTE: an all-comment file has no `on:` trigger, so GitHub will list this as an
-# invalid workflow in the Actions tab. That is cosmetic. If you would rather it
-# be ignored silently, rename the file to `ci.yml.disabled` -- Actions only reads
-# `.yml`/`.yaml` -- and delete this note.
+# GITHUB ACTIONS IS ALSO SWITCHED OFF FOR THE REPO (2026-12-10, the user's call):
+# this all-comment file still made GitHub record a failed "invalid workflow" run
+# on every push, main included. The code stays; only the gate is closed.
+# Re-enabling takes BOTH steps:
+#   1. GH_TOKEN="$(gh auth token --user SohanBiswasSB)" gh api -X PUT \
+#        repos/SohanBiswasSB/Code-Reviewer-Agent/actions/permissions -F enabled=true
+#   2. strip the leading "# " from every line below the divider (and bring the
+#      steps up to date with check.py: pylint and the standards audit came later).
 # ─────────────────────────────────────────────────────────────────────────────
 
 # name: ci

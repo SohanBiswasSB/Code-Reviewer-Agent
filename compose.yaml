@@ -1,0 +1,140 @@
+# The Code Reviewer Agent on one host (T31, G16). Full walkthrough: docs/DEPLOY.md.
+#
+#   cp .env.example .env    # then fill it in: POSTGRES_PASSWORD, LMSTUDIO_*, tokens
+#   docker compose up -d --build --wait                    # app + postgres
+#   docker compose --profile monitor up -d monitor         # the live view, host loopback only
+#   docker compose --profile jobs run --rm prune-checkpoints --keep-days 30 --apply
+#
+# NOT in here, on purpose:
+# - The model server. It runs privately on the GPU host and is reached over a
+#   tailnet (LMSTUDIO_BASE_URL, plus LMSTUDIO_API_KEY for an authenticating
+#   gateway). LM Studio has no auth, so it must never share a public network.
+# - TLS and any public ingress. The API is published on the HOST's loopback
+#   only; put `tailscale serve` (tailnet-only HTTPS) in front of it. Nothing is
+#   reachable beyond the tailnet until G3 (caller authN/Z) is closed.
+# - Secrets. They come from the operator's env file (`.env`, gitignored and
+#   dockerignored), never from this file or the image.
+
+name: code-reviewer-agent
+
+# One definition of "the agent's environment", shared by the API and every job:
+# the operator's env file, then the values this deployment fixes. `environment`
+# wins over `env_file`, so a DATABASE_URL or CRA_DATA_DIR copied from
+# .env.example cannot point the service at a placeholder or at ephemeral disk.
+x-agent-env: &agent-env
+  env_file:
+    - path: ${CRA_ENV_FILE:-.env}
+      required: true
+  environment:
+    # Invariant 11: Postgres, never SQLite or a file. Use a URL-safe password
+    # (e.g. `openssl rand -hex 24`); it is spliced into this URL as-is.
+    DATABASE_URL: postgresql://cra:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/cra
+    CRA_DATA_DIR: /data
+
+x-agent-image: &agent-image
+  image: code-reviewer-agent:local
+  init: true                      # reaps the git subprocesses the evidence source spawns
+
+services:
+  postgres:
+    image: postgres:17            # pinned MAJOR: a major upgrade is a dump/restore (DEPLOY.md)
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cra
+      POSTGRES_DB: cra
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # No `ports:` -- only the services on this compose network reach it.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cra -d cra"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  app:
+    <<: [*agent-env, *agent-image]
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Host loopback only. `tailscale serve` (or another TLS proxy on this host)
+    # is the only way in; see DEPLOY.md.
+    ports:
+      - "127.0.0.1:${CRA_HTTP_PORT:-8000}:8000"
+    volumes:
+      - cra-data:/data
+    # A model server on THIS host, bound to its tailnet IP, is reached at that
+    # IP; this alias is for one bound to the Docker bridge instead.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # The image's HEALTHCHECK probes /healthz; `up --wait` waits on it.
+
+  # The live view (app/monitor.py). It binds 127.0.0.1 and refuses anything
+  # else -- no auth, evidence-derived data -- so it runs in the HOST's network
+  # namespace: 127.0.0.1:8765 is then the host's loopback, reachable over the
+  # tailnet only through `tailscale serve`. (Linux semantics; Docker Desktop
+  # needs host networking enabled to reach it from the Mac.)
+  monitor:
+    <<: *agent-image
+    profiles: ["monitor"]
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - path: ${CRA_ENV_FILE:-.env}
+        required: true
+    environment:
+      CRA_DATA_DIR: /data
+    command: ["python", "-m", "app.monitor", "--port", "${CRA_MONITOR_PORT:-8765}"]
+    volumes:
+      - cra-data:/data:ro          # it reads var/; it never writes
+    healthcheck:
+      disable: true                # the image's probe is the API's /healthz
+
+  # ── scheduled jobs: ONE-SHOT containers, never the web worker (G16) ────────
+  # Run from the host's scheduler (cron / systemd timer), e.g.
+  #   docker compose --profile jobs run --rm prune-checkpoints --keep-days 30 --apply
+  # The arguments after the service name REPLACE `command`, so the default
+  # below is each job's dry run: deleting has to be asked for.
+  prune-checkpoints:
+    <<: [*agent-env, *agent-image]
+    profiles: ["jobs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "jobs.prune_checkpoints"]
+    command: ["--keep-days", "30"]
+    volumes:
+      - cra-data:/data             # the audit store is its index of finished threads
+    healthcheck:
+      disable: true
+
+  prune-activity:
+    <<: [*agent-env, *agent-image]
+    profiles: ["jobs"]
+    entrypoint: ["python", "-m", "jobs.prune_activity"]
+    command: ["--keep-days", "90"]
+    volumes:
+      - cra-data:/data
+    healthcheck:
+      disable: true
+
+  # STUB (CLAUDE.md "Stubbed deliberately"): exits non-zero with
+  # NotImplementedError until the log_review job is written. Defined so the
+  # schedule exists in one place; do not put it on a timer yet.
+  daily-log-review:
+    <<: [*agent-env, *agent-image]
+    profiles: ["jobs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "jobs.daily_log_review"]   # --date YYYY-MM-DD; default yesterday
+    volumes:
+      - cra-data:/data
+    healthcheck:
+      disable: true
+
+volumes:
+  pgdata:       # the checkpoints: every paused approval lives here (invariants 10, 11)
+  cra-data:     # var/: audit, traces, activity, index, reviews, the T29 run lock

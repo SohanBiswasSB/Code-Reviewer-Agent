@@ -17,15 +17,35 @@ configuration that matters. Memory-only development never touched it.
 backends. `app/main.py` enters it once in the FastAPI lifespan. `get_graph()`
 serves the in-memory development case and REFUSES the Postgres one rather than
 rebuilding the same bug.
+
+## A pool, not one connection (T31, 2026-12-10 -- found on a real Postgres)
+
+`from_conn_string` opens ONE connection and keeps it for the life of the
+process. Measured against a real Postgres (the first time this path met one): a
+database restart -- a minor-version upgrade, a container recycle, a failover, an
+idle connection cut by a firewall -- kills that connection, and it never comes
+back. Every later `/run` and `/approve` failed with "the connection is closed"
+while `/healthz` stayed green, until someone restarted the app. The paused
+approvals were safe in the database the whole time; the app just could no longer
+reach them.
+
+The saver now sits on a `psycopg_pool.AsyncConnectionPool` whose `check`
+validates a connection on every checkout and replaces a dead one, so the first
+request after a database restart reconnects instead of failing. The connection
+settings are exactly the ones `from_conn_string` uses (autocommit, which
+`setup()`'s `CREATE INDEX CONCURRENTLY` requires; no prepared statements, so a
+pooler in front of Postgres stays safe; dict rows, which the saver reads).
 """
 from __future__ import annotations
 
 import os
 import warnings
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from app.activity import WARNING, log_event
 from app.graph import build_graph
@@ -35,6 +55,14 @@ _MEMORY_WARNING = (
     "No DATABASE_URL: using MemorySaver. Paused approvals will NOT survive a "
     "restart, and nothing is ever evicted. Development only."
 )
+
+# The saver serialises every database call on its own asyncio lock, so a second
+# connection is never used concurrently -- it is the spare the pool fills while a
+# dead one is being replaced. More would only hold idle server slots.
+POOL_MAX_SIZE = 2
+# How long startup waits for Postgres before failing. Failing is the point: an
+# app that came up without its checkpointer would accept runs it cannot pause.
+POOL_OPEN_TIMEOUT_S = 30.0
 
 
 def _memory_saver():
@@ -71,14 +99,22 @@ async def open_checkpointer():
     # with DATABASE_URL set -- and there is no in-memory fallback to drift into.
     # psycopg-binary is in requirements.txt so libpq is never a system install.
     #
-    # The exit stack owns the saver's close: entering the library's context
-    # manager through it means the connection is released when THIS generator is
-    # closed, whichever way it ends.
-    async with AsyncExitStack() as stack:
-        saver = await stack.enter_async_context(
-            AsyncPostgresSaver.from_conn_string(url, serde=checkpoint_serde()))
+    # A checked pool rather than `from_conn_string`'s single connection: see
+    # "A pool, not one connection" above. `open(wait=True)` makes an unreachable
+    # database fail startup loudly instead of failing the first run.
+    pool = AsyncConnectionPool(
+        url, min_size=1, max_size=POOL_MAX_SIZE, open=False, name="cra-checkpointer",
+        check=AsyncConnectionPool.check_connection,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
+    await pool.open(wait=True, timeout=POOL_OPEN_TIMEOUT_S)
+    # The pool's close is owned here: released when THIS generator is closed,
+    # whichever way it ends.
+    try:
+        saver = AsyncPostgresSaver(pool, serde=checkpoint_serde())
         await saver.setup()          # idempotent; creates the checkpoint tables
         yield saver
+    finally:
+        await pool.close()
 
 
 # The process-wide graph, in a one-slot dict rather than a rebound module

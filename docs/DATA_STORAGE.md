@@ -110,7 +110,9 @@ a field change is not a store.
 
 ```
 schema_version, run_id, thread_id, recorded_at
-outcome                             # human_review | escalated | denied | executed
+outcome                             # human_review | escalated | denied | executed |
+                                    # duplicate (G7) | escalated_on_error (G9) |
+                                    # failed | interrupted | abandoned
 tenant, surface, target, route
 policy_version, prompt_version      # already pinned into state by resolve_tenant
 retrieved[]  {id, score}            # THE highest-value field -- see below

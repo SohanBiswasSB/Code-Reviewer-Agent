@@ -1,4 +1,63 @@
-__pycache__/
-*.pyc
+# What must never reach the image (T31). The build context is the repo root, and
+# everything not listed here is sent to the daemon and may be COPYed.
+
+# Run data: audit records, traces, the activity log, the index, reviews, ledgers.
+# Evidence-derived and sensitive (CLAUDE.md, docs/DATA_STORAGE.md) -- it lives on
+# the deployment's own volume, never in an image that can be pushed or shared.
+var/
+**/var/
+
+# Secrets and per-machine settings. .env.example holds names and defaults only,
+# but the image reads its settings from the environment, so it is not needed.
 .env
+.env.*
+**/.env
+*.pem
+*.key
+
+# Session transcripts are kept outside the repo; refuse them here too in case a
+# copy ever lands inside it (a much wider sensitive surface than the code).
+chat-archive/
+**/chat-archive/
+*.jsonl
+
+# Version control, editor and OS state.
 .git/
+.gitattributes
+.gitignore
+.github/
+.vscode/
+.idea/
+**/.DS_Store
+
+# Caches and build output.
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.log
+build/
+dist/
+
+# Not needed at runtime: tests, lint config, docs, and the deploy files themselves.
+# (prompts/ and tenants/*/prompts/ ARE needed -- they are .md, so no *.md rule.)
+tests/
+docs/
+README.md
+TODO.md
+CLAUDE.md
+MODEL_CARD.md
+check.py
+pytest.ini
+ruff.toml
+.pylintrc
+requirements-dev.txt
+requirements-local.txt
+Dockerfile
+compose.yaml
+.dockerignore
+_backup_*/
+
+# The proof scripts' settings file: offline stub config, not needed in the image.
+scripts/*.env
