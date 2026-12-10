@@ -21,6 +21,7 @@ from adapters.embed_lmstudio import LMStudioEmbedder
 from adapters.platforms import base
 from app import doctor
 from app import main as api
+from app.api_keys import Caller
 from app.api_models import RunRequestV1
 from errors import ConfigError, ProviderAuthError
 from nodes.generate_diagnosis import generate_diagnosis
@@ -371,8 +372,9 @@ def test_run_with_a_refused_key_is_not_reported_as_a_tenant_refusal(monkeypatch,
 
     graph = SimpleNamespace(ainvoke=ainvoke)
     monkeypatch.setattr(api, "get_graph", lambda: graph)
+    caller = Caller("ci", frozenset({"_default"}), frozenset())   # authenticated, allowed
     with pytest.raises(ProviderAuthError):
-        asyncio.run(api.run_surface_v1("code_review", RunRequestV1(target="HEAD")))
+        asyncio.run(api.run_surface_v1("code_review", RunRequestV1(target="HEAD"), caller))
 
 
 def test_the_chat_client_and_the_embedder_carry_the_key(monkeypatch):

@@ -57,9 +57,12 @@ class PRCommentSink(ActionSink):
              context: dict | None = None) -> dict:
         """Post the comment, then try the label; a label failure is partial success.
 
-        `context` (run metadata: tenant, run_id) is the port's and is not read:
-        a comment goes to a URL, so this sink has no use for it.
+        `identity` -- the approver's own token -- wins (invariant 8). Without one,
+        `context["tenant"]` selects that tenant's declared credential (G3); a
+        tenant that declares none posts with no credential, as before. Resolved
+        here, at write time, so the token never enters state or the record.
         """
+        identity = github_client.acting_token(identity, tenant=(context or {}).get("tenant"))
         result = {"comment": None, "label": None}
         result["comment"] = github_client.post_comment(target, action["comment"], identity)
         if action.get("label"):

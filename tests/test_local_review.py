@@ -23,6 +23,7 @@ from adapters.entail_lexical import LexicalEntailer
 from adapters.llm_stub import StubLLM
 from adapters.source_git_local import MAX_DIFF_CHARS, GitLocalSource, GitTargetError, pack_diff
 from app import live, monitor, review
+from app.run_lock import run_lock
 from nodes._render import render_checklist, render_review
 from nodes.independent_review import _entailment, entailment_claims, independent_review
 from nodes.prepush_checks import prepush_checks
@@ -605,3 +606,18 @@ def test_a_flag_without_a_file_renders_instead_of_crashing():
          "file": "Masterclass/Code Documentation/ADMIN_DOCS.md", "line": 3}])
     assert "**tracker** — git author 'me-Usaid'" in text
     assert "`Masterclass/Code Documentation/ADMIN_DOCS.md`:3" in text
+
+
+@pytest.mark.usefixtures("cli")
+def test_the_run_lock_is_free_while_the_cli_waits_for_a_human():
+    """T29: the lock covers model work, never the prompt -- a human may take hours."""
+    seen = []
+
+    def ask(_prompt):
+        """Answer 'n', after proving another run could take the lock right now."""
+        with run_lock("probe", wait_s=0):
+            seen.append("free")
+        return "n"
+
+    assert review.run("_default", "staged", ask=ask, interactive=True) == 0
+    assert seen == ["free"]

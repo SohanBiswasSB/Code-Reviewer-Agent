@@ -27,16 +27,29 @@ that cannot be deserialised destroys the durability the approval gate rests on.
 checks it too, but a check that lives only at the HTTP boundary is bypassed by
 the scheduled job and by any future caller. Same reasoning as `execute`'s
 in-node permission guard: put the check where the work happens.
+
+**So is a tenant's run quota (G12).** `limits.runs_per_hour` / `runs_per_day` in
+the surface's policy block are counted here, from the audit store, before any
+evidence is fetched or any model called -- so the scheduled job, the CLI and the
+API are all held to it, and a refused run costs nothing. Over quota raises
+`QuotaExceeded` (the API answers 429 with Retry-After). What counts as a run is a
+terminal audit record for this tenant and surface; a run REFUSED here (its
+`failed` record names this node) did no work and is not counted, or every
+refusal would extend the window it was refused for. Known blind spot: a run
+paused at the approval gate has no terminal record yet, so it is counted once a
+human answers it -- the per-caller API rate limit bounds how many can pile up.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import config
-from errors import ConfigError
-from schemas.policy import policy_errors
+from errors import ConfigError, QuotaExceeded
+from schemas.policy import LIMIT_WINDOWS_S, is_comment_key, policy_errors
 
 DEFAULT_TENANT = "_default"
 
@@ -54,6 +67,70 @@ def _content_version(obj: dict) -> str:
 
 
 _policy_version = _prompt_version = _content_version
+
+
+def _recorded_at(record: dict) -> datetime | None:
+    """When an audit record was written, or None when it says nothing parseable."""
+    try:
+        when = datetime.fromisoformat(str(record.get("recorded_at")))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _counts(record: dict, tenant: str, surface: str) -> bool:
+    """Is this record a run of `tenant` on `surface` that got past this node?"""
+    if record.get("tenant") != tenant:
+        return False
+    if (record.get("surface") or surface) != surface:
+        return False
+    error = record.get("error")
+    return not (isinstance(error, dict) and error.get("node") == "resolve_tenant")
+
+
+def recent_runs(tenant: str, surface: str, since: datetime, records=None) -> list[datetime]:
+    """When each counted run of `tenant`/`surface` since `since` was recorded, oldest first.
+
+    `records` is injectable for tests; by default the audit store (`config`).
+    """
+    out = []
+    for record in config.audit_records() if records is None else records:
+        if not _counts(record, tenant, surface):
+            continue
+        when = _recorded_at(record)
+        if when is not None and when >= since:
+            out.append(when)
+    return sorted(out)
+
+
+def enforce_limits(tenant: str, surface: str, limits: dict | None, *, now: datetime | None = None,
+                   records=None) -> None:
+    """Raise QuotaExceeded when a declared run quota is spent (G12). Absent = no limit.
+
+    Retry-After is when enough of the oldest counted runs leave the window for
+    one more to fit -- the soonest the same request can succeed, not a guess.
+    """
+    limits = {k: v for k, v in (limits or {}).items() if not is_comment_key(k)}
+    if not limits:
+        return
+    now = now or datetime.now(UTC)
+    history = recent_runs(tenant, surface,
+                          now - timedelta(seconds=max(LIMIT_WINDOWS_S[k] for k in limits)),
+                          records)
+    for key, cap in sorted(limits.items()):
+        window = timedelta(seconds=LIMIT_WINDOWS_S[key])
+        inside = [t for t in history if t >= now - window]
+        if len(inside) >= cap:
+            retry = _retry_after(inside, cap, window, now)
+            raise QuotaExceeded(f"tenant '{tenant}' has used its {key} quota for "
+                                f"'{surface}' ({len(inside)}/{cap}); retry in {retry}s",
+                                retry_after_s=retry)
+
+
+def _retry_after(inside: list[datetime], cap: int, window: timedelta, now: datetime) -> int:
+    """Seconds until enough of the oldest runs in `inside` leave `window` for one more."""
+    frees_at = inside[len(inside) - cap] + window
+    return max(1, math.ceil((frees_at - now).total_seconds()))
 
 
 def resolve_tenant(state: dict, store=None, surface=None) -> dict:
@@ -87,6 +164,7 @@ def resolve_tenant(state: dict, store=None, surface=None) -> dict:
             f"tenant '{tenant}' has not enabled surface '{surface_name}' "
             f"(enabled: {enabled})"
         )
+    enforce_limits(tenant, surface_name, policy.get("limits"))
 
     # Which prompt node keys this surface needs. Resolved from the surface so a
     # new surface with different nodes needs no change here.

@@ -23,6 +23,7 @@ import threading
 import adapters
 import registry
 import surfaces
+from adapters.audit_jsonl import iter_records as iter_audit_records
 from adapters.llm_lmstudio import base_url as lmstudio_base_url
 from adapters.platforms import base as _profiles
 from ports.interfaces import FENCE_MARKERS
@@ -267,9 +268,48 @@ def get_index():
     return cls()
 
 
+@registry.provides("tenant_store")
 def get_tenant_store():
-    """The TenantStore (policy + prompts per codebase). Filesystem by default."""
+    """The TenantStore (policy + prompts per codebase). Filesystem by default.
+
+    Registered as a provider because the credential provider needs a tenant's
+    `codebase.credentials` when its caller holds no pinned policy (a sink).
+    """
     return registry.get_adapter("tenant", os.getenv("TENANT_STORE", "fs"))()
+
+
+@registry.provides("credentials")
+def get_credentials():
+    """The CredentialProvider (G3): a tenant's secret REF -> the secret. `env` by default.
+
+    Policies carry references (`env:NAME`), never tokens; `schemas/policy.py`
+    refuses anything else. Consulted only when no approver identity was given --
+    the approver's own token still wins (invariant 8).
+    """
+    return registry.get_adapter("credentials", os.getenv("CRA_CREDENTIALS", "env"))()
+
+
+def get_notifier():
+    """The Notifier (G13) told when a run pauses at the approval gate.
+
+    Defaults to `log` -- a REAL channel (the activity log, which the monitor
+    shows), for the same reason the audit sink and the guard default to working
+    implementations: a notification you get by remembering to configure one is
+    not one. `CRA_NOTIFIER=webhook` posts to CRA_NOTIFY_WEBHOOK_URL as well.
+    """
+    return registry.get_adapter("notifier", os.getenv("CRA_NOTIFIER", "log"))()
+
+
+def audit_records():
+    """Every audit record on disk, oldest file first -- for counting, never for the port.
+
+    `resolve_tenant` counts a tenant's recent runs from these to enforce its
+    `limits` (G12). Reading is not on the `AuditSink` port on purpose (see
+    `adapters/audit_jsonl.iter_records`), so this reads the JSONL store, which is
+    where the default sink writes; an audit sink with another backend needs its
+    own reader here. Under CRA_AUDIT=null (tests only) there is nothing to count.
+    """
+    return iter_audit_records()
 
 
 def get_audit_sink():
@@ -367,6 +407,8 @@ def registered() -> dict:
         "audit": os.getenv("CRA_AUDIT", "jsonl"),
         "guard": os.getenv("CRA_GUARD", "regex"),
         "tracer": os.getenv("CRA_TRACE", "jsonl"),
+        "credentials": os.getenv("CRA_CREDENTIALS", "env"),
+        "notifier": os.getenv("CRA_NOTIFIER", "log"),
         "surfaces": enabled_surfaces(),
         "platform": plat.name,
         "profile": get_profile(),

@@ -11,6 +11,15 @@ one shape. An undeclared or mistyped field is a 400 (the house rule), not
 FastAPI's default 422. Only `/healthz` sits outside /v1: a load balancer's probe
 must not move when the API version does.
 
+Every /v1 route needs `Authorization: Bearer <key>` (G3; app/api_auth.py, keys
+managed by `python -m app.api_keys`): 401 without a valid key, 403 for a tenant
+the key does not allow, 429 over the per-caller rate. `/v1/run` checks the
+caller may RUN the body's tenant; `/v1/approve` that it may APPROVE the paused
+run's tenant, read from the checkpoint (G13); `/v1/runs/{id}` that it may run or
+approve that run's tenant. The caller's name is written into the run's state
+(`requested_by`, `decided_by`) and so into its audit record. A tenant over its
+run quota (G12, enforced in resolve_tenant) is a 429 with Retry-After too.
+
 Endpoints are async and use `ainvoke` on purpose: `AsyncPostgresSaver` -- the
 only checkpointer that makes a paused approval durable -- requires the async
 path, so writing these synchronously would have quietly locked the service to
@@ -20,8 +29,9 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from langgraph.types import Command
@@ -29,6 +39,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import config
 from app import activity
+from app.api_auth import authenticated_caller, forbid_unless
+from app.api_keys import Caller
 from app.api_models import (
     ApproveRequestV1,
     ApproveResultV1,
@@ -40,9 +52,12 @@ from app.api_models import (
     RunResultV1,
     RunStatusV1,
 )
+from app.approval_notice import notify_awaiting
 from app.deps import get_graph, open_checkpointer, set_graph
 from app.doctor import run_checks
 from app.graph import build_graph
+from app.run_lock import run_lock
+from errors import QuotaExceeded, RunLockBusy
 
 CORRELATION_HEADER = "X-Correlation-Id"
 
@@ -66,7 +81,13 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Code Reviewer Agent (plug-and-play)", lifespan=lifespan)
-v1 = APIRouter(prefix="/v1")
+# Router-level, so every /v1 route -- including one added later -- is
+# authenticated without anyone remembering to. FastAPI resolves a dependency once
+# per request, so a route that also declares `CallerDep` reuses this result.
+v1 = APIRouter(prefix="/v1", dependencies=[Depends(authenticated_caller)])
+CallerDep = Annotated[Caller, Depends(authenticated_caller)]
+# Seconds a 503 "the machine is busy" (T29) tells the caller to wait before retrying.
+RETRY_AFTER_S = 30
 
 
 def envelope(data=None, message: str = "") -> dict:
@@ -74,16 +95,39 @@ def envelope(data=None, message: str = "") -> dict:
     return {"success": True, "message": message, "data": data}
 
 
-def _error(status: int, message: str) -> JSONResponse:
+def _error(status: int, message: str, headers: dict[str, str] | None = None) -> JSONResponse:
     """A failed body, in the same envelope as a successful one."""
-    return JSONResponse(status_code=status,
+    return JSONResponse(status_code=status, headers=headers,
                         content={"success": False, "message": message, "data": None})
+
+
+@app.exception_handler(RunLockBusy)
+async def run_lock_busy(_request: Request, exc: RunLockBusy) -> JSONResponse:
+    """Another run holds this machine (T29): 503, naming the holder, retry later.
+
+    Nothing failed and nothing changed, so the same request succeeds once the
+    holder finishes; Retry-After says when to try.
+    """
+    return _error(503, str(exc), headers={"Retry-After": str(RETRY_AFTER_S)})
+
+
+@app.exception_handler(QuotaExceeded)
+async def quota_exceeded(_request: Request, exc: QuotaExceeded) -> JSONResponse:
+    """A tenant's run quota is spent (G12): 429, with when the next run fits.
+
+    Raised by resolve_tenant -- where the work happens -- before any evidence or
+    model call, so nothing ran and the same request succeeds after Retry-After.
+    """
+    return _error(429, str(exc), headers={"Retry-After": str(exc.retry_after_s)})
 
 
 @app.exception_handler(StarletteHTTPException)
 async def http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
-    """Our own HTTPExceptions and Starlette's (404 route, 405 method), enveloped."""
-    return _error(exc.status_code, str(exc.detail))
+    """Our own HTTPExceptions and Starlette's (404 route, 405 method), enveloped.
+
+    Their headers are kept: a 401 carries WWW-Authenticate, a 429 Retry-After.
+    """
+    return _error(exc.status_code, str(exc.detail), headers=getattr(exc, "headers", None))
 
 
 @app.exception_handler(RequestValidationError)
@@ -112,6 +156,10 @@ async def activity_middleware(request: Request, call_next):
             metadata={"client": request.client.host if request.client else None}) as alog:
         response = await call_next(request)
         alog.set_response(response.status_code)
+        # The authenticated caller's NAME (app/api_auth.py sets it); never the key.
+        caller = getattr(request.state, "caller", None)
+        if caller:
+            alog.add_metadata("caller", caller)
         if response.status_code >= 500:
             alog.record_error(message=f"HTTP {response.status_code}", failure_source="internal")
     response.headers[CORRELATION_HEADER] = cid
@@ -139,8 +187,19 @@ def doctor_v1():
 
 
 def _run_result(thread_id: str, state: dict) -> dict:
-    """Where a run stopped: paused at the approval gate, or ended on its own."""
+    """Where a run stopped: paused at the gate, escalated on an error, or ended on its own.
+
+    `escalated_on_error` (G9): a node before the gate failed, and the graph's
+    failure edge handed the change to a human instead of crashing. Reported as
+    its own status with the `{node, family, error}` the graph recorded (already
+    passed through the InputGuard), because as a plain "ended" it read like the
+    gate had judged the change -- a crash laundered into a verdict.
+    """
     interrupts = state.get("__interrupt__") or ()
+    if not interrupts and state.get("_error"):
+        return {"thread_id": thread_id, "status": "escalated_on_error",
+                "route": state.get("route"), "policy_version": state.get("_policy_version"),
+                "error": state["_error"]}
     if not interrupts:
         # Ended without needing a human -- for `human_review` and
         # `escalate_to_human` that is the whole point of the route.
@@ -154,70 +213,126 @@ def _run_result(thread_id: str, state: dict) -> dict:
 
 
 @v1.post("/run/{surface}", name="run-surface-v1", response_model=EnvelopeV1[RunResultV1])
-async def run_surface_v1(surface: str, body: RunRequestV1):
-    """Drive a surface to the approval gate.
+async def run_surface_v1(surface: str, body: RunRequestV1, caller: CallerDep):
+    """Drive a surface to the approval gate, for a tenant this caller may run (G3).
 
     `data.status` is "awaiting_approval" (suspended at the gate: answer it with
-    POST /v1/approve and the thread_id) or "ended" (finished without a human).
+    POST /v1/approve and the thread_id; the configured Notifier is told, G13) or
+    "ended" (finished without a human).
     """
     if surface not in config.enabled_surfaces():
         raise HTTPException(404, f"surface '{surface}' is not served by this deployment")
-
-    # TODO(G3): authenticate the caller and authorise caller -> tenant. Right now
-    # any caller may run any tenant, which is a real gap and not a stub: see
-    # docs/ARCHITECTURE_GAPS.md G3. resolve_tenant enforces enabled_surfaces,
-    # which is a different (and lesser) check.
+    forbid_unless(caller.may_run(body.tenant), caller, "run", body.tenant)
     thread_id = body.thread_id or str(uuid.uuid4())
     try:
-        state = await get_graph().ainvoke(
-            {"tenant": body.tenant, "surface": surface, "target": body.target,
-             # Mirrored into state so the audit record can name its thread; the
-             # graph itself keys on config, not on this.
-             "thread_id": thread_id, "github_token": body.github_token},
-            config={"configurable": {"thread_id": thread_id}})
+        # wait_s=0: busy is a 503 naming the holder, at once (see app/run_lock.py).
+        with run_lock(f"api run {surface} {body.tenant} ({thread_id})", wait_s=0):
+            state = await get_graph().ainvoke(
+                {"tenant": body.tenant, "surface": surface, "target": body.target,
+                 # Mirrored into state so the audit record can name its thread;
+                 # the graph itself keys on config, not on this.
+                 "thread_id": thread_id, "github_token": body.github_token,
+                 "requested_by": caller.name},
+                config={"configurable": {"thread_id": thread_id}})
     except PermissionError as e:
+        if isinstance(e, QuotaExceeded):
+            raise          # the tenant's quota: 429 + Retry-After (quota_exceeded)
         # resolve_tenant refusing a surface the tenant has not enabled
         raise HTTPException(403, str(e)) from None
     result = _run_result(thread_id, state)
-    return envelope(result, "waiting for approval" if result["status"] == "awaiting_approval"
-                    else "the run ended without needing approval")
+    if result["status"] == "escalated_on_error":
+        err = result["error"]
+        return envelope(result, f"the AI review stopped at {err.get('node')} "
+                                f"({err.get('family')} failure); nothing was posted -- "
+                                f"a human must review this change")
+    if result["status"] != "awaiting_approval":
+        return envelope(result, "the run ended without needing approval")
+    notify_awaiting(body.tenant, thread_id, state["__interrupt__"][0].value,
+                    requested_by=caller.name, via="api")
+    return envelope(result, "waiting for approval")
 
 
 @v1.post("/approve", name="approve-v1", response_model=EnvelopeV1[ApproveResultV1])
-async def approve_v1(body: ApproveRequestV1):
-    """Resume a paused run with a human's answer.
+async def approve_v1(body: ApproveRequestV1, caller: CallerDep):
+    """Resume a paused run with a human's answer -- if this caller may approve its tenant.
 
     `approved` is a strict boolean (see ApproveRequestV1), and `execute`
     re-checks `is True` independently, so nothing but a real `true` can post.
+
+    G13: the tenant is read from the paused run's own checkpoint, not from the
+    request, so a caller cannot name a tenant it may approve to answer a run of
+    another. The check comes BEFORE "is it waiting?", so a caller with no right
+    to the tenant learns nothing about the run's state, and a refused caller
+    resumes nothing. The caller's name travels into the run as `decided_by`
+    (via Command.update, applied before await_approval resumes), so the denial
+    record await_approval writes and the completed record both name who
+    answered. `approved` itself still comes only from the resume value
+    (invariant 5).
     """
     cfg = {"configurable": {"thread_id": body.thread_id}}
     graph = get_graph()
-    snapshot = await graph.aget_state(cfg)
-    if not snapshot.next:
-        raise HTTPException(409, f"thread '{body.thread_id}' is not awaiting approval")
+    # The "still waiting?" check and the resume happen under ONE hold of the run
+    # lock (T29). As two separate steps, two approvals arriving together could
+    # both see the thread waiting and both resume it: the review posted twice.
+    # Now the second gets a 503 while the first runs, and a 409 after it.
+    with run_lock(f"api approve {body.thread_id}", wait_s=0):
+        snapshot = await graph.aget_state(cfg)
+        tenant = (snapshot.values or {}).get("tenant")
+        if tenant is None:          # no such run: nothing to authorise against
+            raise HTTPException(409, f"thread '{body.thread_id}' is not awaiting approval")
+        forbid_unless(caller.may_approve(tenant), caller, "approve runs of", tenant)
+        if not snapshot.next:
+            raise HTTPException(409, f"thread '{body.thread_id}' is not awaiting approval")
+        activity.log_event("approval",
+                           "approval.granted" if body.approved else "approval.denied",
+                           severity=activity.INFO if body.approved else activity.WARNING,
+                           tenant=tenant,
+                           metadata={"thread_id": body.thread_id, "via": "api",
+                                     "caller": caller.name})
+        try:
+            state = await graph.ainvoke(
+                Command(resume=body.approved, update={"decided_by": caller.name}),
+                config=cfg)
+        except PermissionError as e:
+            # The expected path for a denial: execute refuses rather than posting.
+            return envelope({"thread_id": body.thread_id, "approved": False,
+                             "status": "refused", "detail": str(e)},
+                            "declined: nothing was posted")
+    return _approve_result(body.thread_id, state)
 
-    activity.log_event("approval", "approval.granted" if body.approved else "approval.denied",
-                       severity=activity.INFO if body.approved else activity.WARNING,
-                       metadata={"thread_id": body.thread_id, "via": "api"})
-    try:
-        state = await graph.ainvoke(Command(resume=body.approved), config=cfg)
-    except PermissionError as e:
-        # The expected path for a denial: execute refuses rather than posting.
-        return envelope({"thread_id": body.thread_id, "approved": False,
-                         "status": "refused", "detail": str(e)}, "declined: nothing was posted")
-    executed = bool(state.get("result"))
-    return envelope({"thread_id": body.thread_id, "approved": state.get("approved"),
-                     "status": "executed" if executed else "ended",
-                     "result": state.get("result")},
-                    "the review was written" if executed else "the run ended")
+
+def _approve_result(thread_id: str, state: dict) -> dict:
+    """What resuming did: executed, a DUPLICATE of an earlier post (G7), or ended.
+
+    A duplicate is `execute` finding this exact approved action already posted
+    to this target: it returns the earlier result and sends nothing. Reported
+    as "executed / the review was written" it would tell the approver a second
+    post happened when none did, and hide which run actually posted it.
+    """
+    result = state.get("result")
+    data = {"thread_id": thread_id, "approved": state.get("approved"), "result": result}
+    if (state.get("_idempotency") or {}).get("status") == "duplicate":
+        dup = (result or {}).get("duplicate_of") or {}
+        return envelope({**data, "status": "duplicate", "duplicate_of": dup},
+                        f"already posted by run {dup.get('run_id')} at {dup.get('posted_at')}; "
+                        f"nothing was posted again")
+    if result:
+        return envelope({**data, "status": "executed"}, "the review was written")
+    return envelope({**data, "status": "ended"}, "the run ended")
 
 
 @v1.get("/runs/{thread_id}", name="run-status-v1", response_model=EnvelopeV1[RunStatusV1])
-async def run_status_v1(thread_id: str):
-    """What is this run waiting on? Useful after a restart, to find pending gates."""
+async def run_status_v1(thread_id: str, caller: CallerDep):
+    """What is this run waiting on? Useful after a restart, to find pending gates.
+
+    Only for a caller that may run or approve the run's tenant (G3): a pending
+    run's proposed action is not for every key holder to read.
+    """
     snapshot = await get_graph().aget_state({"configurable": {"thread_id": thread_id}})
     if snapshot.created_at is None:
         raise HTTPException(404, f"no such thread '{thread_id}'")
+    tenant = (snapshot.values or {}).get("tenant")
+    forbid_unless(caller.may_view(tenant), caller, "read runs of", tenant)
     return envelope({"thread_id": thread_id, "next": list(snapshot.next),
                      "awaiting_approval": bool(snapshot.next),
                      "policy_version": snapshot.values.get("_policy_version"),
@@ -227,4 +342,5 @@ async def run_status_v1(thread_id: str):
 app.include_router(v1)
 
 # GET /v1/auth/github/callback -> store the approver's OAuth token on the thread,
-# so execute() writes as the person who approved rather than a shared credential.
+# so execute() writes as the person who approved rather than the tenant's own
+# credential (G3: codebase.credentials, the fallback when no approver token).

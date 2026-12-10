@@ -75,6 +75,8 @@ class SelectedV1(BaseModel):
     audit: str
     guard: str
     tracer: str
+    credentials: str
+    notifier: str
     surfaces: list[str]
     platform: str
     profile: str
@@ -115,29 +117,57 @@ class DoctorReportV1(BaseModel):
     warned: int
 
 
+class RunErrorV1(BaseModel):
+    """Why an AI review stopped before the gate (G9): which node, which side failed.
+
+    `family` is `external` (a model server or provider), `storage`, `config` or
+    `internal` (a bug). `error` was passed through the InputGuard by the graph
+    before it was kept anywhere -- an exception can quote the evidence.
+    """
+
+    node: str | None = None
+    family: str | None = None
+    error: str | None = None
+
+
 class RunResultV1(BaseModel):
     """POST /v1/run/{surface}: where the run stopped.
 
     `awaiting_approval` carries what a human needs to decide (proposed_action,
-    reasoning); `ended` carries the route and the review's decision.
+    reasoning); `ended` carries the route and the review's decision;
+    `escalated_on_error` carries `error` -- the AI review stopped, nothing was
+    posted, and a human must review the change.
     """
 
     thread_id: str
-    status: Literal["awaiting_approval", "ended"]
+    status: Literal["awaiting_approval", "ended", "escalated_on_error"]
     route: str | None = None
     review: str | None = None
     policy_version: str | None = None
     proposed_action: dict[str, Any] | None = None
     reasoning: str | None = None
+    error: RunErrorV1 | None = None
+
+
+class DuplicateOfV1(BaseModel):
+    """The earlier run that already posted this exact action to this target (G7)."""
+
+    run_id: str | None = None
+    posted_at: str | None = None
 
 
 class ApproveResultV1(BaseModel):
-    """POST /v1/approve: what resuming the run did."""
+    """POST /v1/approve: what resuming the run did.
+
+    `duplicate`: the approved action was already posted by `duplicate_of`'s run,
+    so nothing was posted again; `result` is that earlier post's result.
+    """
 
     thread_id: str
     approved: bool | None
-    status: Literal["executed", "ended", "refused"]
+    status: Literal["executed", "duplicate", "ended", "refused"]
     result: dict[str, Any] | None = None
+    duplicate_of: DuplicateOfV1 | None = None
     detail: str | None = None
 
 

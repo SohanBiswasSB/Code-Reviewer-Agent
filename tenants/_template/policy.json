@@ -6,7 +6,11 @@
     "language": "python",
     "root": "/repos/repo-name",
     "extra": "anything worth knowing, e.g. workers live in the same repo",
-    "index_exclude": ["path/or/dir/glob that must never be indexed, e.g. data exports"]
+    "index_exclude": ["path/or/dir/glob that must never be indexed, e.g. data exports"],
+    "credentials": {
+      "_comment": "G3. Secret REFERENCES, never secrets: env:NAME reads that environment variable when a GitHub call has no approver token (the approver's own token always wins). A raw token here is refused at run start. Omit the block to use no tenant credential.",
+      "github": "env:GITHUB_TOKEN_REPO_NAME"
+    }
   },
 
   "enabled_surfaces": ["code_review"],
@@ -17,6 +21,11 @@
     "severity_allowlist": ["low", "medium"],
     "allowed_actions": ["comment", "comment+label"],
     "escalate_to_human": true,
-    "risky_areas": ["migrations", "auth"]
+    "risky_areas": ["migrations", "auth"],
+    "limits": {
+      "_comment": "G12. Run quotas for THIS surface, counted from the audit store at run start (resolve_tenant); over quota the run is refused before any model call (HTTP 429 + Retry-After). Whole numbers >= 1; omit a key (or the block) for no limit. Only these keys exist: an unknown one is refused, never ignored.",
+      "runs_per_hour": 20,
+      "runs_per_day": 100
+    }
   }
 }

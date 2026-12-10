@@ -8,6 +8,7 @@ than an unused name. `platforms` registers cuda/mac/cpu/studio the same way.
 from . import (
     action_sinks,
     audit_jsonl,
+    credentials_env,
     detectors,
     embed_lmstudio,
     entail_cross_encoder,
@@ -16,6 +17,7 @@ from . import (
     llm_lmstudio,
     llm_openai,
     llm_stub,
+    notifiers,
     platforms,
     rerank_cross_encoder,
     rerank_gateway,
@@ -32,6 +34,7 @@ from . import (
 __all__ = [
     "action_sinks",
     "audit_jsonl",
+    "credentials_env",
     "detectors",
     "embed_lmstudio",
     "entail_cross_encoder",
@@ -40,6 +43,7 @@ __all__ = [
     "llm_lmstudio",
     "llm_openai",
     "llm_stub",
+    "notifiers",
     "platforms",
     "rerank_cross_encoder",
     "rerank_gateway",

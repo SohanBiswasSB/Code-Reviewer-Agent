@@ -21,10 +21,14 @@ class GitHubSource:
     def gather(self, target: str, **opts) -> dict:
         """The `EvidenceSource` port: the issue/PR at `target`, with `check_runs` filled.
 
-        `opts["token"]` is the caller's credential, passed through to both reads.
-        Raises whatever github_client raises -- today `NotImplementedError`.
+        `opts["token"]` is the approver's credential and wins when given; without
+        it the tenant's own declared credential is used (G3), found through
+        `opts["codebase"]` -- the run's pinned binding. The token is used for
+        these two reads and never returned or stored. Raises whatever
+        github_client raises -- today `NotImplementedError`.
         """
-        token = opts.get("token")
+        token = github_client.acting_token(opts.get("token"), tenant=opts.get("tenant"),
+                                           codebase=opts.get("codebase"))
         raw = github_client.fetch_issue(target, token)
         # Populate check runs for REAL rather than hardcoding [] -- classify's
         # `deterministic` branch is only reachable from a live CI result, so a
