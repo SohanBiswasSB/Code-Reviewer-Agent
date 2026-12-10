@@ -120,18 +120,30 @@ services:
     healthcheck:
       disable: true
 
-  # STUB (CLAUDE.md "Stubbed deliberately"): exits non-zero with
-  # NotImplementedError until the log_review job is written. Defined so the
-  # schedule exists in one place; do not put it on a timer yet.
+  # One day of CloudWatch->S3 log exports through log_review, per tenant
+  # (jobs/daily_log_review.py). No arguments = yesterday (UTC), every tenant
+  # whose policy enables log_review; `--date YYYY-MM-DD --tenant T` narrows it.
+  # A run that reaches the approval gate is LEFT PAUSED in Postgres and the
+  # Notifier is told; answer it with POST /v1/approve. Rerunning a day is safe:
+  # a pending or reviewed day starts nothing, a failed one is retried.
+  # Exit 0 ok, 1 a tenant failed/was refused, 2 usage, 75 run lock busy.
+  #
+  # Where the logs are: `codebase.logs.bucket` / `.prefix` in each tenant's
+  # policy, else CRA_LOG_BUCKET / CRA_LOG_PREFIX (default `daily`) from .env.
+  # AWS credentials come from boto3's standard chain -- the host's instance
+  # role (IMDSv2 needs a hop limit of 2 to reach a container) or AWS_* values
+  # in .env -- never from this file. Read-only IAM: s3:ListBucket, s3:GetObject
+  # (+ kms:Decrypt for SSE-KMS). Do NOT add an `environment:` block here: YAML
+  # merge is shallow, so it would replace x-agent-env's and drop DATABASE_URL.
   daily-log-review:
     <<: [*agent-env, *agent-image]
     profiles: ["jobs"]
     depends_on:
       postgres:
         condition: service_healthy
-    entrypoint: ["python", "-m", "jobs.daily_log_review"]   # --date YYYY-MM-DD; default yesterday
+    entrypoint: ["python", "-m", "jobs.daily_log_review"]
     volumes:
-      - cra-data:/data
+      - cra-data:/data             # audit store (the rerun check reads it), run lock, activity
     healthcheck:
       disable: true
 

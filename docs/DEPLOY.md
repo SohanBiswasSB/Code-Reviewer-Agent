@@ -158,6 +158,8 @@ Values you set in `.env`:
 | `RERANKER`, `ENTAILER` | `none` and `lexical` (the defaults). `cross_encoder` loads a model from the HF cache, and the image ships no models. |
 | `GITHUB_TOKEN_<T>` | Per-tenant credentials, referenced from `tenants/<t>/policy.json` as `env:GITHUB_TOKEN_<T>` (G3). The approver's own token still wins (invariant 8). |
 | `CRA_NOTIFIER`, `CRA_NOTIFY_WEBHOOK_URL` | Approval notifications (G13). The webhook URL is a secret. |
+| `CRA_LOG_BUCKET`, `CRA_LOG_PREFIX` | log_review's export bucket and key prefix (default `daily`), used only by a tenant whose policy declares no `codebase.logs`. See "`daily-log-review`". |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Only where no instance/task role is available; boto3's standard chain reads them. Read-only S3 access, nothing else. |
 | `CRA_API_RATE_PER_MIN` | Per-caller rate limit (default 30). |
 | `CRA_ENV` | `prod`. It is recorded on every activity entry. |
 | `CRA_AUDIT`, `CRA_TRACE`, `CRA_GUARD`, `CRA_ACTIVITY` | Leave them at their real defaults (`jsonl`, `jsonl`, `regex`, `jsonl`). The `null` variants are for tests only. |
@@ -213,28 +215,87 @@ set `CRA_SOURCE_CODE_REVIEW=git_local`, `CRA_SINK_CODE_REVIEW=review_file` and
 ## Scheduled jobs (G16)
 
 Each job is a one-shot container that runs on the same image and volume and then
-exits. The arguments after the service name replace the default, and **the
-default is a dry run**. Deleting has to be asked for with `--apply`.
+exits. The arguments after the service name replace the default, and for the
+prune jobs **the default is a dry run**. Deleting has to be asked for with `--apply`.
 
 ```bash
 docker compose --profile jobs run --rm prune-checkpoints --keep-days 30           # dry run
 docker compose --profile jobs run --rm prune-checkpoints --keep-days 30 --apply
 docker compose --profile jobs run --rm prune-activity --keep-days 90 --apply
+docker compose --profile jobs run --rm daily-log-review                           # yesterday, UTC
+docker compose --profile jobs run --rm daily-log-review --date 2026-09-01 --tenant milesone
 ```
 
 Example host crontab (`crontab -e` as the deploying user, in the repo directory):
 
 ```cron
+CRON_TZ=UTC
 15 3 * * *  cd /srv/Code_Reviewer_Agent && docker compose --profile jobs run --rm prune-checkpoints --keep-days 30 --apply >> /var/log/cra-jobs.log 2>&1
 30 3 * * 0  cd /srv/Code_Reviewer_Agent && docker compose --profile jobs run --rm prune-activity --keep-days 90 --apply >> /var/log/cra-jobs.log 2>&1
+30 4 * * *  cd /srv/Code_Reviewer_Agent && docker compose --profile jobs run --rm daily-log-review >> /var/log/cra-jobs.log 2>&1
 ```
 
 `prune-checkpoints` keeps invariant 10 on Postgres: the needs_postgres test
 proves it. It finds candidates in the audit store, re-checks live state, and
 **keeps** any thread still parked at the gate, even one that has a terminal audit
-record and zero retention. `daily-log-review` is a **deliberate stub**: it exits
-non-zero with `NotImplementedError`. It is defined so the schedule lives in one
-place. Do not put it on a timer yet.
+record and zero retention.
+
+### `daily-log-review`
+
+Runs yesterday's (UTC) CloudWatch->S3 log export through the `log_review` surface
+for every tenant whose policy enables it (`--tenant` for one, `--date` for
+another finished day; today and later are refused, since a partial day would be
+recorded as that day's review). Schedule it **after** the CloudWatch export task
+for the day has finished -- the 04:30 UTC line above assumes an export that lands
+shortly after midnight; move it if yours runs later.
+
+- **A run that reaches the approval gate is left paused** in Postgres
+  (invariant 10) and the configured Notifier is told (`CRA_NOTIFIER`, G13).
+  Answer it with `POST /v1/approve` and the thread id `daily-<tenant>-<date>`.
+  Nothing is ever approved by the job. An approved run writes the report to
+  `/data/reports/<tenant>/<date>.{json,md}`.
+- **Safe to rerun.** A day that is pending or reviewed starts nothing ("already
+  pending" / "already reviewed", no second notice). A day that failed
+  (`escalated_on_error`, e.g. the export had not landed yet) is retried as a new
+  thread `daily-<tenant>-<date>-r2`, up to 5 attempts.
+- **Requires `DATABASE_URL`** (compose sets it): without a durable checkpointer
+  the paused run would vanish when the container exits, so the job refuses to start.
+- **Exit codes:** 0 ok (paused, ended, or already done), 1 at least one tenant
+  escalated on an error / was refused / ran out of attempts, 2 usage (bad date,
+  unknown tenant, no `DATABASE_URL`, `log_review` not in `SURFACES`), 75 the run
+  lock stayed busy (T29; rerun later).
+
+**Where the logs are read from.** Per tenant, `codebase.logs.bucket` and
+`codebase.logs.prefix` in its `policy.json`; otherwise `CRA_LOG_BUCKET` and
+`CRA_LOG_PREFIX` (default `daily`) from `.env`. The day is
+`s3://<bucket>/<prefix>/<YYYY-MM-DD>/`, or put `{date}` in the prefix for
+another layout (`exports/{date}/backend`). Two tenants may not both fall back
+to `CRA_LOG_BUCKET`: they would review each other's logs, so the job refuses
+them until each declares its own bucket. Objects may be gzip (CloudWatch's
+`.gz`) or plain text; the service name is taken from the key
+(`<task-id>/ecs/<container>/<task-id>/000000.gz` -> `<container>`).
+
+**AWS credentials** come from boto3's standard chain and never from the policy,
+the image or `compose.yaml`: on EC2, the instance role (set the IMDSv2 hop limit
+to 2 so a container can reach it); otherwise `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY` / `AWS_REGION` in `.env`. The role needs read-only access
+and nothing more:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": "s3:ListBucket",
+   "Resource": "arn:aws:s3:::<bucket>",
+   "Condition": {"StringLike": {"s3:prefix": ["<prefix>/*"]}}},
+  {"Effect": "Allow", "Action": "s3:GetObject",
+   "Resource": "arn:aws:s3:::<bucket>/<prefix>/*"}
+]}
+```
+
+Add `kms:Decrypt` on the bucket's key if it uses SSE-KMS. A refused or missing
+bucket fails the run as a configuration error, throttling or an S3 outage as a
+provider error, and a day with no export objects as an evidence error -- all
+three are recorded as `escalated_on_error` and make the job exit 1, never a
+quiet day.
 
 ## Backup and restore
 
@@ -327,8 +388,10 @@ on the volume. Finally the three jobs run as one-shot containers.
 - **GitHub mode does not work.** The four network calls in
   `tools/github_client.py` are stubbed, so PR-comment reviews cannot run. Local
   review (`git_local` with `review_file`) works.
-- **`jobs/daily_log_review.py` and the S3 log read are stubs.** log_review cannot
-  run on a schedule.
+- **log_review has not met a real bucket yet.** The S3 read and the daily job
+  are implemented and tested offline (botocore's Stubber); the first run needs
+  the export bucket, the read-only role above, and an ingested index for the
+  tenant's retrieval namespace.
 - **No model-server profile for the chosen GPU host, and vLLM is unverified**
   (see "The model server").
 - **G17: there is no capability eval.** The gate suite proves the guardrails
