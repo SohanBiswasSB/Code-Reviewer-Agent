@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from adapters import llm_lmstudio
 from config import enabled_surfaces
 from registry import list_registered
 
@@ -74,6 +75,17 @@ def _offline_retriever(monkeypatch):
     monkeypatch.setenv("RERANKER", "none")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_model_server_breaker(monkeypatch):
+    """Every test starts with a CLOSED circuit breaker (G9).
+
+    The breaker is per-process state by design, so without this a test that
+    exhausts a few model calls would leave it open, and a later, unrelated test
+    would fail fast with "breaker open" -- an order-dependent failure.
+    """
+    monkeypatch.setattr(llm_lmstudio, "_BREAKER", llm_lmstudio.CircuitBreaker())
+
+
 def _git(root: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
 
@@ -96,7 +108,8 @@ def fixture_git_repo(tmp_path):
     return root
 
 
-LIVE_MARKERS = ("needs_server", "needs_model")
+# needs_postgres (T31): the checkpointer restart proof, against a real database.
+LIVE_MARKERS = ("needs_server", "needs_model", "needs_postgres")
 
 
 def pytest_collection_modifyitems(config, items):

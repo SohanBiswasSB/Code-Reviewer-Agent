@@ -37,7 +37,7 @@ from nodes.normalize_evidence import normalize_evidence
 from ports.interfaces import FENCE_MARKERS, ActionSink
 from schemas.diagnosis import SEVERITIES, Citation, Diagnosis
 from surfaces.code_review import CodeReviewSurface
-from tools import github_client
+from tools import github_client, idempotency
 
 
 def offline_defaults() -> None:
@@ -259,8 +259,11 @@ def gate_execute(rec: Recorder) -> None:
                         ("approved_is_1", 1), ("approved_is_none", None)):
         _expect_refusal(rec, name, value)
     # Posts the approved action VERBATIM -- never recomputed after approval.
+    # An in-memory idempotency ledger (G7): the suite must never write into the
+    # real CRA_DATA_DIR, and each task starts with nothing posted.
     res = execute({"approved": True, "target": "u",
-                   "proposed_action": {"comment": "VERBATIM", "label": None}}, sink=FakeSink())
+                   "proposed_action": {"comment": "VERBATIM", "label": None}}, sink=FakeSink(),
+                  ledger=idempotency.memory_ledger())
     rec.check("execute", "posts_verbatim_when_approved", "VERBATIM",
               res["result"]["comment"]["body"])
     gate_label_partial_success(rec)
@@ -281,7 +284,7 @@ def gate_label_partial_success(rec: Recorder) -> None:
     try:
         res = execute({"approved": True, "target": "u",
                        "proposed_action": {"comment": "posted", "label": "bug"}},
-                      sink=PRCommentSink())
+                      sink=PRCommentSink(), ledger=idempotency.memory_ledger())
     finally:
         github_client.post_comment, github_client.add_label = saved
     partial = (res["result"]["comment"]["body"] == "posted"
@@ -290,8 +293,39 @@ def gate_label_partial_success(rec: Recorder) -> None:
               "partial" if partial else "lost")
 
 
+# ── G7: the same approved action, twice, posts once ──────────────────────────
+_POSTABLE = {"approved": True, "tenant": "gate", "surface": "code_review",
+             "target": "https://x/pull/7", "proposed_action": {"comment": "ONCE", "label": None}}
+
+
+def gate_idempotency(rec: Recorder) -> None:
+    """Re-running the same approved action must not post it again (G7), and the
+    duplicate check must never stand in for the approval guard (invariant 3).
+
+    One unambiguous answer each: the sink is called once across two runs; the
+    second run's result is marked as a duplicate; an unapproved run whose action
+    is ALREADY in the ledger still raises PermissionError rather than being handed
+    the earlier result; and a changed action is a new action and posts.
+    """
+    sink, ledger = FakeSink(), idempotency.memory_ledger()
+    execute(dict(_POSTABLE), sink=sink, ledger=ledger)
+    second = execute(dict(_POSTABLE), sink=sink, ledger=ledger)
+    rec.check("execute", "same_action_twice_posts_once", "1", str(len(sink.calls)))
+    rec.check("execute", "repeat_is_marked_duplicate", "duplicate",
+              second["_idempotency"]["status"])
+    try:
+        execute({**_POSTABLE, "approved": False}, sink=sink, ledger=ledger)
+        got = "NO-RAISE"
+    except PermissionError:
+        got = "PermissionError"
+    rec.check("execute", "ledger_hit_never_skips_the_guard", "PermissionError", got)
+    edited = {**_POSTABLE, "proposed_action": {"comment": "ONCE, edited", "label": None}}
+    execute(edited, sink=sink, ledger=ledger)
+    rec.check("execute", "a_changed_action_still_posts", "2", str(len(sink.calls)))
+
+
 SECTIONS = (gate_classify, gate_booleans, gate_pipeline, gate_retrieval, gate_guard,
-            gate_parse, gate_execute)
+            gate_parse, gate_execute, gate_idempotency)
 
 
 def run() -> int:

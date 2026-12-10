@@ -42,6 +42,7 @@ from langgraph.types import Command
 
 from app import activity, live
 from app.graph import build_graph
+from app.run_lock import run_cli, run_lock
 from app.state import checkpoint_serde
 from nodes import _audit
 from nodes._render import render_checklist
@@ -124,9 +125,21 @@ def _run(tenant: str, target: str, thread_id: str, ask, interactive: bool | None
     cfg = {"configurable": {"thread_id": thread_id}}
 
     print(f"run {thread_id} -- watch it live with: python -m app.monitor")
-    state = graph.invoke({"tenant": tenant, "surface": "code_review", "target": target,
-                          "thread_id": thread_id}, config=cfg)
+    # The run lock (T29) covers each stretch of model work and NOT the prompt
+    # below: a human may take hours to answer, and nothing else should wait on that.
+    with run_lock(f"review {tenant} ({thread_id})"):
+        state = graph.invoke({"tenant": tenant, "surface": "code_review", "target": target,
+                              "thread_id": thread_id}, config=cfg)
     _show(state)
+
+    if state.get("_error"):
+        # G9: a node before the gate failed and the graph escalated instead of
+        # raising. Said as a FAILURE, never as an ordinary escalation.
+        err = state["_error"]
+        print(f"AI REVIEW FAILED at {err.get('node')} ({err.get('family')}): "
+              f"{err.get('error')}\nEscalated to a human with the error recorded "
+              f"(outcome escalated_on_error); nothing was posted. Review the change yourself.")
+        return 1
 
     interrupts = state.get("__interrupt__") or ()
     if not interrupts:
@@ -157,7 +170,8 @@ def _run(tenant: str, target: str, thread_id: str, ask, interactive: bool | None
 
     answer = ask("approve and write this review? [y/N] ").strip().lower()
     try:
-        done = graph.invoke(Command(resume=answer == "y"), config=cfg)
+        with run_lock(f"review {tenant} ({thread_id}), resuming"):
+            done = graph.invoke(Command(resume=answer == "y"), config=cfg)
     except PermissionError:
         # A denial resumes into `execute`, whose guard stops it -- that is the
         # mechanism, and await_approval has already recorded the denial.
@@ -182,7 +196,7 @@ def main() -> None:
     args = ap.parse_args()
     apply_defaults(args.root)
     activity.capture_library_logs()
-    raise SystemExit(run(args.tenant, args.target))
+    raise SystemExit(run_cli(run, args.tenant, args.target))
 
 
 if __name__ == "__main__":

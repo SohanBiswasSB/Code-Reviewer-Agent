@@ -389,7 +389,8 @@ const ROUTE={ai_investigation:"AI investigation",deterministic:"Deterministic fi
 const STATUS={executed:["Approved","b-ok"],escalated:["Escalated","b-warn"],denied:["Declined","b-idle"],
  human_review:["Human review","b-warn"],ended:["Ended","b-idle"],crashed:["Crashed","b-err"],
  incomplete:["Stopped","b-err"],in_progress:["In progress","b-info"],
- awaiting_approval:["Awaiting approval","b-info"],abandoned:["Not approved","b-idle"]};
+ awaiting_approval:["Awaiting approval","b-info"],abandoned:["Not approved","b-idle"],
+ duplicate:["Already posted","b-idle"]};
 const FILTERS=[["all","All"],["to_human","Sent to a human"],["executed","Approved"],["failed","Crashed / stopped"]];
 /* A filter key -> does run r belong. "to_human" is escalated OR routed straight to a
    human, the same two buckets the "Sent to a human" card counts, so a card and its
@@ -659,7 +660,8 @@ function glance(r){
  const box=el("dl","card glance"),kv=(k,val,mono)=>{if(val==null||val==="")return;const d=el("div");d.append(el("dt",null,k),el("dd",mono?"mono":null,String(val)));box.append(d)};
  const end=r.ended_at?new Date(r.ended_at):null,start=end&&r.total_ms?new Date(end.getTime()-r.total_ms):null;
  const posted={executed:"Review written",escalated:"Nothing posted: a human decides",denied:"Declined: nothing written",
-  awaiting_approval:"Waiting for your y/n",abandoned:"Nothing written",human_review:"Sent to a human",crashed:"Nothing written",incomplete:"Nothing written"}[r.status];
+  awaiting_approval:"Waiting for your y/n",abandoned:"Nothing written",human_review:"Sent to a human",crashed:"Nothing written",incomplete:"Nothing written",
+  duplicate:"Already posted by an earlier run: not posted again (G7)"}[r.status];
  kv("Codebase",`${r.tenant||"?"}${r.surface&&r.surface!=="code_review"?" · "+r.surface:""}`);
  kv(base?"Branch under review":"Change",head,true);kv("Compared with",base,true);
  kv("Result",[(STATUS[r.status]||[r.status])[0],posted].filter(Boolean).join(" — "));

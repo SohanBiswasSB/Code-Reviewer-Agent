@@ -34,6 +34,16 @@ gate is recorded as `abandoned`, exactly as an unattended CLI review is.
 The checks still run and the verdict still stands; the AI section says it
 stopped and why. A gateway 502 on 2026-11-24 used to end the whole review with a
 traceback and nothing to read.
+
+Since G9's failure edges (2026-12-10) such an error no longer propagates out of
+`graph.invoke`: the graph escalates the run and leaves `_error` ({node, family,
+guarded message}) in state, which is read here. WHERE it failed decides what can
+be said. After the checks (`classify` or a model node), the checks are complete
+and only the AI section stopped. Before them (`fetch_evidence`,
+`normalize_evidence`, `prepush_checks`), nothing was checked: the command says so
+and exits 2, and the ledger is NOT reconciled -- reconciling an empty result would
+mark every open finding "fixed" and could print "clear to push" for a change
+nobody checked.
 """
 from __future__ import annotations
 
@@ -49,6 +59,7 @@ import config
 from app import activity, live
 from app.findings_ledger import Ledger, Report
 from app.graph import build_graph
+from app.run_lock import run_cli, run_lock
 from app.state import checkpoint_serde
 from errors import ProviderError
 from nodes import _audit
@@ -98,27 +109,48 @@ def _has_changes(target: str) -> bool:
     return bool(out.strip())
 
 
-def _run_graph(tenant: str, target: str, thread_id: str) -> tuple[dict, str | None]:
-    """One graph run. Returns its state and, if the model server failed, why.
+# Nodes after `prepush_checks`: an error captured in one of these left the
+# computed checks complete in state (see the module docstring).
+_AFTER_CHECKS = frozenset({"classify", "generate_diagnosis", "independent_review"})
+CANNOT_CHECK_EXIT = 2
 
-    A ProviderError (the server is down or answered wrongly, retries exhausted) is
-    the one failure handled here: the checks ran before any model call, and the
-    checkpoint still holds them, so they are read back and reported. Every other
-    exception is a bug or a bad target and propagates (after `_traced` has
-    written its audit record).
+
+def _one_line(message: str) -> str:
+    """An error message on one line: a gateway answers an outage with an HTML page."""
+    return " ".join(re.sub(r"<[^>]+>", " ", str(message)).split())[:300]
+
+
+def _run_graph(tenant: str, target: str, thread_id: str) -> tuple[dict, str | None]:
+    """One graph run. Returns its state and, if the AI part failed, why.
+
+    The failure normally arrives as `_error` in the final state: the graph's
+    failure edge (G9) escalated the run instead of raising, and the checks it
+    computed first are in that state. A ProviderError that still propagates is
+    handled the same way, from the checkpoint. Every other exception is a bug or
+    a bad target and propagates (after `_traced` has written its audit record).
     """
     graph = build_graph(checkpointer=MemorySaver(serde=checkpoint_serde()))
     cfg = {"configurable": {"thread_id": thread_id}}
     try:
-        state = graph.invoke({"tenant": tenant, "surface": "code_review", "target": target,
-                              "thread_id": thread_id}, config=cfg)
+        with run_lock(f"precheck {tenant} ({thread_id})"):        # T29
+            state = graph.invoke({"tenant": tenant, "surface": "code_review",
+                                  "target": target, "thread_id": thread_id}, config=cfg)
     except ProviderError as e:
-        # One line: a gateway answers an outage with an HTML error page.
-        return graph.get_state(cfg).values, " ".join(re.sub(r"<[^>]+>", " ", str(e)).split())[:300]
+        return graph.get_state(cfg).values, _one_line(str(e))
+    if state.get("_error"):
+        return state, _one_line(state["_error"].get("error", ""))
     if state.get("__interrupt__"):
         _audit.write(graph.get_state(cfg).values, "abandoned")
         live.finish(thread_id, "abandoned")
     return state, None
+
+
+def _checks_missing(state: dict) -> str | None:
+    """Why the computed checks did NOT run, or None when they did."""
+    err = state.get("_error") or {}
+    if err and err.get("node") not in _AFTER_CHECKS:
+        return f"{err.get('node')} failed: {_one_line(err.get('error', ''))}"
+    return None
 
 
 def _scope(state: dict) -> list[str]:
@@ -187,7 +219,10 @@ def _print(target: str, scope: list[str], state: dict, report: Report,
 
 
 def run(args) -> int:
-    """Review the change, reconcile with the ledger, print, save. Exit 0 = clear."""
+    """Review the change, reconcile with the ledger, print, save.
+
+    Exit 0 = clear, 1 = something to fix, 2 = the change could not be checked.
+    """
     ledger = Ledger.load(args.tenant)
     target = _prepare(args, ledger)
     if not _has_changes(target):
@@ -201,6 +236,13 @@ def run(args) -> int:
             metadata={"target": target, "thread_id": thread_id}) as alog:
         print(f"run {thread_id} -- watch it live with: python -m app.monitor")
         state, ai_error = _run_graph(args.tenant, target, thread_id)
+        missing = _checks_missing(state)
+        if missing:
+            print(f"precheck could not check {target}: {missing}\n"
+                  "Nothing was checked, so nothing is reported fixed or clear. "
+                  "Fix the cause and run it again.")
+            alog.set_response(CANNOT_CHECK_EXIT)
+            return CANNOT_CHECK_EXIT
         flags = [c for c in state.get("_checks") or [] if c.get("status") == "flag"]
         scope = _scope(state)
         report = ledger.reconcile(flags, _ai_findings(state), scope)
@@ -261,7 +303,7 @@ def main() -> None:
     activity.capture_library_logs()
     action = (dismiss_cmd if args.dismiss else undismiss_cmd if args.undismiss
               else list_cmd if args.list else run)
-    raise SystemExit(action(args))
+    raise SystemExit(run_cli(action, args))
 
 
 if __name__ == "__main__":

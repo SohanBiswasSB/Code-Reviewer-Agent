@@ -9,12 +9,16 @@ Several callers, because no single node observes every terminal outcome:
     pinned by tests precisely to prove routing is not the mechanism. Routing
     denials past `execute` to reach an audit node would remove that defence in
     depth, so the node that *observes* the denial records it instead.
-  · `app/graph.py::_traced` calls `write_failure` for a run that CRASHED in any
-    node (G9, 2026-11-17), and `app/review.py` records a CLI run left at the
-    gate as `abandoned`.
+  · `app/graph.py::_traced` calls `write_failure` for a run that CRASHED in a
+    node whose errors still RAISE (G9, 2026-11-17), and `app/review.py` records
+    a CLI run left at the gate as `abandoned`.
 
-G9's failure EDGES are still open; when they land, these paths should collapse
-onto one terminal audit path.
+Since G9's failure EDGES landed (2026-12-10), an escalatable error BEFORE the
+gate no longer comes through `write_failure`: `_traced` puts `error_entry(...)`
+into state as `_error` and the graph routes the run to `audit`, the normal
+terminal, which records it as `escalated_on_error`. One terminal path, one
+record. `write_failure` remains for what must still raise (a bug, Ctrl-C,
+anything in or after the gate).
 """
 from __future__ import annotations
 
@@ -119,15 +123,23 @@ def build_record(state: dict, outcome: str) -> dict:
             for s in (state.get("_retrieved") or [])
             if isinstance(s, dict)
         ],
-        # Which node failed and why, for a run that CRASHED (G9). Absent on
-        # every other outcome. The message passed through the InputGuard first:
-        # an exception can quote the evidence it choked on.
+        # Which node failed and why, for a run that CRASHED or was escalated on
+        # an error (G9): {node, family, error}. Absent on every other outcome.
+        # The message passed through the InputGuard first: an exception can
+        # quote the evidence it choked on.
         "error": state.get("_error"),
         "approved": state.get("approved"),
+        # WHO started the run and who answered its gate (G3/G13): caller names
+        # from the API key store, never a key. None for a run the CLI drove.
+        "requested_by": state.get("requested_by"),
+        "decided_by": state.get("decided_by"),
         # Whether the write was attributable to a human, NEVER the token itself.
         "approver_identity_present": bool(state.get("github_token")),
         "action": state.get("proposed_action"),
         "result": state.get("result"),
+        # G7: the action's idempotency key, and whether this run posted it or
+        # found it already posted (`duplicate`, nothing sent). Absent before execute.
+        "idempotency": state.get("_idempotency"),
     }
 
     record["gates"] = _gates(state.get("_policy") or {})
@@ -195,17 +207,30 @@ def write(state: dict, outcome: str, sink=None) -> dict:
                        "outcome": outcome}}
 
 
-def write_failure(state: dict, node: str, exc: BaseException, outcome: str = "failed",
-                  sink=None) -> dict:
-    """The record for a run that CRASHED in `node` (G9).
+def error_entry(state: dict, node: str, exc: BaseException, family: str) -> dict:
+    """`{node, family, error}` for a failure in `node`: the `_error` state value (G9).
 
-    The graph has no failure edges, so an exception in any node used to end the
-    run with no audit record at all -- invariant 9 ("every terminal path writes
-    one") held only for the paths that did not fail, and the runs most worth
-    reading were the ones missing. `app/graph.py::_traced` calls this from its
-    one insertion point, then re-raises: recording a failure never handles it.
+    The message passes through the InputGuard before it is kept anywhere: an
+    exception can quote the evidence it choked on (a diff line, a log line, a
+    token in a URL), and this dict lands in the checkpoint and the audit record.
+    `family` is the side that failed (`external`, `storage`, `config`,
+    `internal` -- `app/graph.py::_failure_source`), so a reader can tell "the
+    model server was down" from "the config is wrong" without parsing text.
     """
     text = f"{type(exc).__name__}: {exc}"[:500]
     tenant = state.get("tenant") or "_default"
     cleaned, _ = config.get_input_guard().sanitize(text, tenant=tenant)
-    return write({**state, "_error": {"node": node, "error": cleaned}}, outcome, sink=sink)
+    return {"node": node, "family": family, "error": cleaned}
+
+
+def write_failure(state: dict, error: dict, outcome: str = "failed", sink=None) -> dict:
+    """The record for a run that CRASHED; `error` is `error_entry(...)` for it (G9).
+
+    An exception that RAISES out of the graph never reaches the `audit` node,
+    so invariant 9 ("every terminal path writes one") would hold only for the
+    paths that did not fail. `app/graph.py::_traced` calls this from its one
+    insertion point, then the exception propagates: recording a failure never
+    handles it. (An escalatable error before the gate takes the failure EDGE
+    to `audit` instead, and is not recorded here.)
+    """
+    return write({**state, "_error": error}, outcome, sink=sink)

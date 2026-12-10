@@ -24,16 +24,25 @@ Two things worth knowing about this file:
     matcher load-bearing for WHICH WEIGHTS RUN -- which is why it is strict: the
     old `w in g` clause would have bound `qwen3-8b` to a DeepSeek-R1 distill and
     then actually called it.
+
+  · **A circuit breaker sits in front of every model-server call (G9,
+    2026-12-10)**, in `with_retry`, so the chat client, the embedder and the
+    rerank gateway share it. Retries handle a blip; the breaker handles an
+    outage: after `CRA_BREAKER_FAILURES` consecutive failed calls it fails fast
+    for `CRA_BREAKER_COOLDOWN_S` instead of spending every caller's full retry
+    budget against a server that is down. See `CircuitBreaker`.
 """
 from __future__ import annotations
 
 import json as _json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import openai
 from openai import OpenAI
@@ -176,6 +185,121 @@ def announce_retry(attempt: RetryAttempt, error: BaseException, wait: float, sle
         sleep(wait)
 
 
+# ── circuit breaker (G9) ─────────────────────────────────────────────────────
+DEFAULT_BREAKER_FAILURES = 3        # consecutive failed CALLS (each after its retries)
+DEFAULT_BREAKER_COOLDOWN_S = 60.0
+
+
+def breaker_policy() -> tuple[int, float]:
+    """(failures to open, cooldown seconds) from CRA_BREAKER_FAILURES / CRA_BREAKER_COOLDOWN_S.
+
+    Read per call, like `retry_policy`, so a changed env applies without a
+    restart. `CRA_BREAKER_FAILURES=0` disables the breaker (it never opens).
+    """
+    failures = max(0, int(os.getenv("CRA_BREAKER_FAILURES", str(DEFAULT_BREAKER_FAILURES))))
+    cooldown = max(0.0, float(os.getenv("CRA_BREAKER_COOLDOWN_S",
+                                        str(DEFAULT_BREAKER_COOLDOWN_S))))
+    return failures, cooldown
+
+
+@dataclass
+class CircuitBreaker:
+    """Fail fast while the model server is down; let ONE trial call find out when it is back.
+
+    Why (G9): with retries at their defaults, a call against a dead server costs
+    3 attempts and 20 s of backoff before it gives up. A review makes several
+    model calls, an ingest thousands of embedding calls, and each paid that in
+    full -- minutes of hammering a server that was not going to answer, and a
+    gateway that rate-limits us for the trouble.
+
+    States, all per process and guarded by one lock (the API runs graph threads
+    concurrently, and they share the server):
+
+      * closed -- calls go through. A call that fails TRANSIENTLY after all its
+        retries (or with a ProviderError from below) counts one failure; any
+        answer from the server -- success, or a non-transient error such as a
+        genuine 400 -- proves it is up and resets the count.
+      * open -- reached at `CRA_BREAKER_FAILURES` consecutive failures. Every
+        call fails at once with ProviderError("model server unavailable:
+        breaker open ..."), no request sent, until `CRA_BREAKER_COOLDOWN_S` has
+        passed. ProviderError, so the graph's failure edge escalates the run with
+        the reason (app/graph.py) exactly as for an outage seen directly.
+      * half-open -- after the cooldown ONE caller is admitted as the trial,
+        with a single attempt (no retries: the point is to probe, not to
+        hammer). Success closes the breaker; a transient failure re-opens it for
+        another cooldown. Others fail fast while the trial is in flight. A trial
+        that never reports back (Ctrl-C, a bug) is stale after one cooldown and
+        another caller may try, so the breaker cannot wedge itself shut.
+
+    Counted per CALL, not per attempt, so the retry policy is unchanged inside a
+    call: a blip that recovers on attempt 2 never reaches the breaker.
+    `clock` is injectable for tests.
+    """
+
+    clock: Callable[[], float] = time.monotonic
+    failures: int = 0
+    opened_at: float | None = None
+    trial_at: float | None = None
+    last_reason: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def admit(self, what: str) -> bool:
+        """Let a call through (True if it is the half-open trial), or raise ProviderError."""
+        _, cooldown = breaker_policy()
+        with self._lock:
+            if self.opened_at is None:
+                return False
+            now = self.clock()
+            wait = self.opened_at + cooldown - now
+            trial_running = self.trial_at is not None and now - self.trial_at < cooldown
+            if wait <= 0 and not trial_running:
+                self.trial_at = now
+                return True
+            why = ("a trial call is in progress" if wait <= 0
+                   else f"failing fast for another {wait:.0f}s")
+            raise ProviderError(
+                f"{what}: model server unavailable: breaker open after {self.failures} "
+                f"consecutive failed call(s) ({self.last_reason}); {why}, no request sent. "
+                f"It retries by itself after CRA_BREAKER_COOLDOWN_S={cooldown:g}s.")
+
+    def answered(self) -> None:
+        """The server answered (a result, or an error that is not an outage): close."""
+        with self._lock:
+            self.failures, self.opened_at, self.trial_at = 0, None, None
+
+    def failed(self, reason: str, trial: bool) -> None:
+        """One call failed as an outage; open at the threshold, or re-open after a trial."""
+        threshold, _ = breaker_policy()
+        with self._lock:
+            self.failures += 1
+            self.last_reason = reason
+            if trial or (threshold and self.failures >= threshold and self.opened_at is None):
+                self.opened_at, self.trial_at = self.clock(), None
+
+    def reset(self) -> None:
+        """Back to closed with no history (a fresh process; tests)."""
+        self.answered()
+        with self._lock:
+            self.last_reason = ""
+
+
+_BREAKER = CircuitBreaker()
+
+
+def model_server_breaker() -> CircuitBreaker:
+    """The process's one breaker for the model server (chat, embeddings, rerank)."""
+    return _BREAKER
+
+
+def _exhausted(what: str, attempts: int, why: str, e: BaseException, trial: bool) -> ProviderError:
+    """The ProviderError for a transient failure that will not be tried again."""
+    if trial:
+        return ProviderError(f"{what}: model server unavailable: the breaker's trial call "
+                             f"failed ({why}), open again: {type(e).__name__}: {e}")
+    return ProviderError(f"{what}: model server unavailable after {attempts} "
+                         f"attempt(s) ({why}): {type(e).__name__}: {e}")
+
+
 def with_retry(call, *, what: str, role: str | None = None, model: str | None = None,
                sleep=None):
     """Run `call()`; on a TRANSIENT failure wait and try again, up to the policy.
@@ -190,21 +314,34 @@ def with_retry(call, *, what: str, role: str | None = None, model: str | None = 
     502 was labelled an "internal" failure, and nothing above the adapter could
     catch "the model server is down" without importing openai -- so a precheck
     lost its finished pre-push checks to a traceback.
+
+    Every attempt first asks the circuit breaker (`CircuitBreaker`): while it is
+    open the call fails fast with ProviderError and nothing is sent, and the
+    half-open trial gets one attempt, not the retry budget.
     """
     sleep = sleep or time.sleep           # resolved per call, so it can be patched
     retries, waits = retry_policy()
+    breaker = model_server_breaker()
     for attempt in range(retries + 1):
+        trial = breaker.admit(what)
         try:
-            return call()
+            result = call()
         except (openai.OpenAIError, ConnectionError) as e:
             why = transient_reason(e)
-            if why is None or isinstance(e, ProviderError):
+            if why is None:
+                breaker.answered()        # the server is up; the request was wrong
                 raise
-            if attempt == retries:
-                raise ProviderError(f"{what}: model server unavailable after {retries + 1} "
-                                    f"attempt(s) ({why}): {type(e).__name__}: {e}") from e
+            if isinstance(e, ProviderError):
+                breaker.failed(why, trial)
+                raise
+            if trial or attempt == retries:
+                breaker.failed(why, trial)
+                raise _exhausted(what, attempt + 1, why, e, trial) from e
             announce_retry(RetryAttempt(what, role, model, attempt + 2, retries + 1, why), e,
                            waits[min(attempt, len(waits) - 1)], sleep)
+            continue
+        breaker.answered()
+        return result
     raise AssertionError("unreachable")   # the loop always returns or raises
 
 

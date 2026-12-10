@@ -118,6 +118,12 @@ def _model_missing_hint(server: str, _local: bool) -> str:
 # (substrings that identify the failure, the hint or a function of (server, local)).
 # First match wins, so the specific key errors come before the generic connection one.
 _CRASH_HINTS = (
+    # First: its message also quotes the outage that opened it, which the
+    # generic connection hint below would otherwise claim.
+    (("breaker open", "breaker's trial call"),
+     "The model server failed several calls in a row, so the circuit breaker is failing "
+     "fast instead of waiting on it (CRA_BREAKER_FAILURES / CRA_BREAKER_COOLDOWN_S). Check "
+     "the server; the breaker lets one trial call through after its cooldown."),
     (("LMSTUDIO_API_KEY is not set",),
      "The model server needs an API key and none was loaded. Load your key file in the "
      "shell that runs the review, then retry."),
@@ -301,9 +307,18 @@ def _guide_escalated(v: _RunView, _why: list[str]) -> list[dict]:
 
 
 def _guide_crashed(v: _RunView, why: list[str]) -> list[dict]:
-    """Crashed: say where, then the server-aware hint and the retry."""
+    """Crashed: say where, then the server-aware hint and the retry.
+
+    Also the guide for `escalated_on_error` (G9): the run did not die, it took
+    the failure edge to a human -- but the cause is a failure, not a verdict, so
+    it is shown as one (monitor_runs maps the outcome to `crashed`), with the
+    one extra fact that matters: nothing was posted, and a human owns the change.
+    """
     err = v.run.get("error") or {}
     why.append(f"Crashed at {err.get('step')}: {_first_line(err.get('message'))}")
+    if v.audit.get("outcome") == "escalated_on_error":
+        why.append("The run was escalated to a human with this error recorded instead of "
+                   "being reviewed. Nothing was posted. The gate never judged this change.")
     server = (v.audit.get("runtime") or v.runtime or {}).get("model_server") or base_url()
     return [_step("admin", crash_hint(err.get("message") or "", server), tab="steps"),
             _step("admin", "Then re-run it.", command=retry_command(v.run, v.runtime))]
@@ -338,6 +353,14 @@ def _guide_executed(v: _RunView, why: list[str]) -> list[dict]:
     return [_step("reviewer", "Read the written review" + (f": {path}" if path else "."))]
 
 
+def _guide_duplicate(v: _RunView, why: list[str]) -> list[dict]:
+    """Approved, but this exact action was already posted to this target (G7)."""
+    first = (v.audit.get("idempotency") or {}).get("first_run_id") or "an earlier run"
+    why.append(f"Passed the checks and was approved, but the identical action was already "
+               f"posted to this target by {first}. It was not posted again.")
+    return []
+
+
 def _guide_denied(_v: _RunView, why: list[str]) -> list[dict]:
     """Declined at the prompt: nothing to do."""
     why.append("Passed the checks, but was declined at the approval prompt. "
@@ -355,7 +378,8 @@ def _guide_human_review(_v: _RunView, why: list[str]) -> list[dict]:
 _STATUS_GUIDES = {"escalated": _guide_escalated, "crashed": _guide_crashed,
                   "incomplete": _guide_incomplete, "awaiting_approval": _guide_awaiting,
                   "abandoned": _guide_abandoned, "executed": _guide_executed,
-                  "denied": _guide_denied, "human_review": _guide_human_review}
+                  "denied": _guide_denied, "human_review": _guide_human_review,
+                  "duplicate": _guide_duplicate}
 
 
 def _off_target_steps(v: _RunView, index_built: str | None) -> list[dict]:

@@ -9,6 +9,8 @@ the provider's rather than "internal".
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 import httpx
 import openai
@@ -188,3 +190,119 @@ def test_each_call_traces_a_prompt_hash_and_text_only_when_asked(tmp_path, monke
     (row,) = [r for r in rows if r["span"] == "llm.call"]
     assert row["role"] == "judge" and row["prompt_sha"].startswith("sha256:")
     assert ("USER-TEXT" in json.dumps(row)) is stored
+
+
+# ── the circuit breaker (G9) ─────────────────────────────────────────────────
+@dataclass
+class Clock:
+    """A clock the test moves by hand."""
+
+    now: float = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture(name="breaker")
+def fixture_breaker(monkeypatch):
+    """A fresh breaker on a hand-moved clock: 2 failed calls open it for 60 s."""
+    monkeypatch.setenv("CRA_BREAKER_FAILURES", "2")
+    monkeypatch.setenv("CRA_BREAKER_COOLDOWN_S", "60")
+    monkeypatch.setenv("CRA_LLM_RETRIES", "1")
+    b = llm_lmstudio.CircuitBreaker(clock=Clock())
+    monkeypatch.setattr(llm_lmstudio, "_BREAKER", b)
+    return b
+
+
+def _down(n=10):
+    return flaky(*[openai.APIConnectionError(request=REQ)] * n)
+
+
+def test_consecutive_failed_calls_open_the_breaker_and_it_fails_fast(breaker, waits):
+    """After N exhausted calls, the next call sends NOTHING and says why."""
+    for _ in range(2):
+        call, _calls = _down()
+        with pytest.raises(ProviderError, match="after 2 attempt"):
+            with_retry(call, what="completion", sleep=waits.append)
+    call, calls = _down()
+    with pytest.raises(ProviderError, match="breaker open after 2 consecutive") as info:
+        with_retry(call, what="completion", sleep=waits.append)
+    assert calls["n"] == 0, "an open breaker must not hammer the server"
+    assert "model server unavailable" in str(info.value) and breaker.opened_at is not None
+
+
+def test_a_recovered_blip_never_reaches_the_breaker(breaker, waits):
+    """Counted per CALL: a call that recovers on its retry resets the count."""
+    call, _ = _down()
+    with pytest.raises(ProviderError):
+        with_retry(call, what="completion", sleep=waits.append)
+    call, _ = flaky(openai.APIConnectionError(request=REQ))
+    assert with_retry(call, what="completion", sleep=waits.append) == "ok"
+    assert breaker.failures == 0 and breaker.opened_at is None
+
+
+def test_a_genuine_bad_request_proves_the_server_is_up(breaker, waits):
+    """A non-transient error is an ANSWER: it resets the count instead of adding to it."""
+    call, _ = _down()
+    with pytest.raises(ProviderError):
+        with_retry(call, what="completion", sleep=waits.append)
+    call, _ = flaky(bad_request("Invalid model identifier"))
+    with pytest.raises(openai.BadRequestError):
+        with_retry(call, what="completion", sleep=waits.append)
+    assert breaker.failures == 0
+
+
+def test_after_the_cooldown_one_trial_closes_or_reopens_it(breaker, waits):
+    """Half-open: ONE attempt, no retries. Failure re-opens; success closes."""
+    breaker.failed("down", trial=False)
+    breaker.failed("down", trial=False)
+    breaker.clock.now += 61
+    call, calls = _down()
+    with pytest.raises(ProviderError, match="trial call failed"):
+        with_retry(call, what="completion", sleep=waits.append)
+    assert calls["n"] == 1 and waits == [], "the trial is one attempt, not the retry budget"
+    call, calls = flaky()
+    with pytest.raises(ProviderError, match="breaker open"):
+        with_retry(call, what="completion", sleep=waits.append)
+    assert calls["n"] == 0, "re-opened for a full cooldown"
+    breaker.clock.now += 61
+    assert with_retry(call, what="completion", sleep=waits.append) == "ok"
+    assert breaker.opened_at is None and breaker.failures == 0
+
+
+def test_only_one_caller_is_the_trial(breaker):
+    """While the trial is out, everyone else fails fast; a lost trial goes stale."""
+    breaker.failed("down", trial=False)
+    breaker.failed("down", trial=False)
+    breaker.clock.now += 61
+    assert breaker.admit("completion") is True
+    with pytest.raises(ProviderError, match="trial call is in progress"):
+        breaker.admit("embedding")
+    breaker.clock.now += 61                 # the trial never reported back (Ctrl-C)
+    assert breaker.admit("completion") is True, "a stale trial must not wedge it shut"
+
+
+def test_the_breaker_can_be_turned_off(breaker, waits, monkeypatch):
+    """CRA_BREAKER_FAILURES=0: it never opens, and every call pays its own retries."""
+    monkeypatch.setenv("CRA_BREAKER_FAILURES", "0")
+    for _ in range(5):
+        call, calls = _down()
+        with pytest.raises(ProviderError, match="after 2 attempt"):
+            with_retry(call, what="completion", sleep=waits.append)
+        assert calls["n"] == 2
+    assert breaker.opened_at is None
+
+
+def test_the_breaker_is_thread_safe(breaker):
+    """Many threads failing at once count every failure exactly once."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _i: breaker.failed("down", trial=False), range(200)))
+    assert breaker.failures == 200 and breaker.opened_at is not None
+
+
+def test_the_monitor_names_the_breaker_not_a_dead_connection():
+    """Its message quotes the outage; the hint must still point at the breaker."""
+    hint = monitor_guidance.crash_hint(
+        "ProviderError: completion: model server unavailable: breaker open after 3 "
+        "consecutive failed call(s) (could not reach the model server)", "http://localhost:1234")
+    assert "circuit breaker" in hint

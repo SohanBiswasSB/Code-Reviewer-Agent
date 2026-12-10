@@ -34,6 +34,11 @@ class TriageState(TypedDict, total=False):
     thread_id: str              # the resumable identity, mirrored from config so the
                                 # audit record can name the thread a prune job must keep
     github_token: str | None    # the approver's own OAuth token, when present
+    requested_by: str | None    # the authenticated API caller that started the run (G3);
+                                # a NAME from the key store, never the key
+    decided_by: str | None      # the caller that answered the gate, approve OR deny (G13).
+                                # Who answered -- never whether: `approved` stays
+                                # await_approval's alone (invariant 5)
 
     # ── resolved once, by resolve_tenant, and pinned for the whole run ───────
     _run_id: str                # correlates every audit record written for this run
@@ -60,7 +65,13 @@ class TriageState(TypedDict, total=False):
     _interrupt_payload: dict    # what the human was actually shown
     approved: bool              # written ONLY by await_approval, from the resume
     result: dict
+    _idempotency: dict          # G7: this action's key, and posted | duplicate (execute)
     _audit: dict                # did the run record persist? (G6) -- never the record itself
+
+    # ── failure edge (G9) ────────────────────────────────────────────────────
+    _error: dict                # {node, family, error}: a node BEFORE the gate failed
+                                # and the run was escalated to a human (app/graph.py).
+                                # The message is guarded; plain values only.
 
 
 # ── what may be reconstructed from a checkpoint (T15) ────────────────────────

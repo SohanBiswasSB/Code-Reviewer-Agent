@@ -16,12 +16,27 @@ from nodes._audit import write
 def _outcome(state: dict) -> str:
     """Which terminal this run reached, read from what earlier nodes wrote.
 
-    `executed` if a sink returned a result, `escalated` if the gate said so,
-    `human_review` if classify routed there, else `ended`. Checked in that order,
-    so a run that executed is never labelled by an earlier step.
+    In order:
+
+      * `escalated_on_error` -- a node before the gate failed and the failure
+        edge (G9, app/graph.py) sent the run here with `_error` set. Checked
+        FIRST and named apart from `escalated` on purpose: the monitor and
+        `tools.calibrate` read outcomes, and a model-server outage recorded as
+        an ordinary escalation would read as "the gate judged this change and
+        said no" -- a crash laundered into a verdict. Nothing can have executed
+        on this path: the edge goes straight here, never through the gate.
+      * `duplicate` -- execute found this exact approved action already posted
+        to this target (G7) and returned the earlier result without posting.
+      * `executed` if a sink returned a result, `escalated` if the gate said so,
+        `human_review` if classify routed there, else `ended`.
+
+    A run that executed is never labelled by an earlier step.
     """
+    if state.get("_error"):
+        return "escalated_on_error"
     if state.get("result") is not None:
-        return "executed"
+        dup = (state.get("_idempotency") or {}).get("status") == "duplicate"
+        return "duplicate" if dup else "executed"
     review = state.get("review")
     if review is not None and getattr(review, "decision", None) == "escalate_to_human":
         return "escalated"

@@ -24,11 +24,42 @@ invariant in docs/MULTI_TENANT.md: **tenants tune values, they never remove the
 boundary.**
 
 Swap for a DB/remote adapter later without touching nodes — same TenantStore port.
+
+## Files are cached, and an edit is picked up without a restart (G15, 2026-12-10)
+
+Every run re-read and re-parsed `_default` and the tenant's `policy.json` and
+up to four prompt files, through a fresh store `config.get_tenant_store()`
+builds per call -- and the monitor's guidance re-reads a policy per run shown.
+`_read_cached` now keeps each file's parsed content keyed by
+(path, mtime_ns, size, inode), checked with `fstat` on the handle it would read
+from, so:
+
+  * an edit -- in place, or by an editor's write-new-and-rename (new inode) --
+    changes the key and is read on the very next request: no restart, no bust;
+  * an edit that does not PARSE (truncated JSON mid-save) raises, as it always
+    did, and is never stored: the cache keeps no entry for the broken version,
+    so the fixed file is read as soon as it lands -- the bad edit cannot poison
+    anything, and is never papered over with the last good copy either;
+  * an edit that parses but is INVALID (a threshold of "high") is cached as the
+    raw file it is, and is rejected where it always was: `resolve_tenant`
+    validates the merged policy at run start, every run (G11). Caching the bytes
+    does not cache a verdict about them.
+  * a file that disappears is dropped from the cache and read as absent.
+
+Callers get a deep copy of a cached policy, so a caller that mutates what it
+was given cannot change the next run's policy. One lock guards the dict; the
+read and parse happen outside it. Per process, at most one entry per path.
+
+The residual: an edit that keeps the same size and inode within one mtime tick
+(nanoseconds on APFS and ext4) would be missed until the next change.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import threading
+from collections.abc import Callable
 
 from registry import adapter
 
@@ -55,6 +86,43 @@ def _deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
+# path -> ((mtime_ns, size, inode), parsed content). See the module docstring.
+_CACHE: dict[str, tuple[tuple[int, int, int], object]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _read_cached(path: str, parse: Callable[[str], object]):
+    """`parse(text of path)`, cached by the file's identity; None if there is no file.
+
+    The identity comes from `fstat` on the open handle, the same file the text
+    would be read from, so a swap between checking and reading cannot pair one
+    version's key with another's content. A `parse` that raises stores nothing.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            ident = (st.st_mtime_ns, st.st_size, st.st_ino)
+            with _CACHE_LOCK:
+                hit = _CACHE.get(path)
+            if hit is not None and hit[0] == ident:
+                return hit[1]
+            text = f.read()
+    except FileNotFoundError:
+        with _CACHE_LOCK:
+            _CACHE.pop(path, None)
+        return None
+    value = parse(text)
+    with _CACHE_LOCK:
+        _CACHE[path] = (ident, value)
+    return value
+
+
+def clear_cache() -> None:
+    """Forget every cached file. Never needed for an edit (module docstring); for tests."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
 @adapter("tenant", "fs")
 class FsTenantStore:
     """The `TenantStore` port over a `tenants/` directory (module docstring)."""
@@ -67,10 +135,7 @@ class FsTenantStore:
     def _read_prompt(self, tenant: str, surface: str, node: str) -> str | None:
         """One prompt file's text, or None when that tenant has none for this node."""
         path = os.path.join(self.root, tenant, "prompts", surface, f"{node}.md")
-        if not os.path.exists(path):
-            return None
-        with open(path, encoding="utf-8") as f:
-            return f.read()
+        return _read_cached(path, str)       # a str is immutable: no copy needed
 
     def prompt(self, tenant: str, surface: str, node: str) -> str:
         """The composed prompt: org contract + this tenant's delta.
@@ -108,10 +173,9 @@ class FsTenantStore:
     def _raw_policy(self, tenant: str) -> dict:
         """A tenant's `policy.json` as written, or {} when it has none."""
         path = os.path.join(self.root, tenant, "policy.json")
-        if not os.path.exists(path):
-            return {}
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        raw = _read_cached(path, json.loads)
+        # A copy: the cached dict is shared by every later request (module docstring).
+        return copy.deepcopy(raw) if raw is not None else {}
 
     def policy(self, tenant: str, surface: str) -> dict:
         """One surface's policy for `tenant`, deep-merged over `_default`.

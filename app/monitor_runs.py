@@ -17,6 +17,12 @@ Since G9 a crash does leave a `failed` / `interrupted` record (written by
 `app/graph.py::_traced`), but the join stays: the spans are where each stage's
 status, duration and retries come from, and a run paused at the approval gate
 still has no audit record at all.
+
+Those two outcomes, and `escalated_on_error` (a node before the gate failed and
+the run took the failure edge to a human, G9), are all shown as `crashed`: the
+page's failure bucket, red, with the failed step. An error escalation must not
+read as an ordinary `escalated` -- that would claim the gate judged the change.
+The precise outcome stays on the run as `outcome`.
 """
 from __future__ import annotations
 
@@ -216,10 +222,15 @@ def _shown_run_ids(grouped: dict, audits: dict, live: list[dict]) -> list[str]:
                   key=last_seen, reverse=True)[:RECENT_RUNS]
 
 
+# Audit outcomes that mean a node FAILED, however the run then ended (module docstring).
+FAILURE_OUTCOMES = frozenset({"failed", "interrupted", "escalated_on_error"})
+
+
 def _run_status(rid: str, spans: list[dict], audit: dict, failed: bool) -> tuple[str, dict]:
     """A run's status, and the record to show for it (a provisional one if paused)."""
     if audit:
-        return audit.get("outcome") or "ended", audit
+        outcome = audit.get("outcome") or "ended"
+        return ("crashed" if outcome in FAILURE_OUTCOMES else outcome), audit
     if failed:
         return "crashed", audit
     if spans and spans[-1].get("status") == "suspended":
@@ -240,6 +251,10 @@ def _build_run(rid: str, spans: list[dict], audit: dict, retries: RetryIndex) ->
               "duration_ms": s.get("duration_ms"), "ended_at": s.get("ts"),
               "error": s.get("error"), "retries": retries.within(s)} for s in spans]
     err = next((s for s in steps if s["status"] == "error"), None)
+    if err is None and (audit.get("error") or {}).get("node"):
+        # No error span (tracing off, or its row lost): the audit record names
+        # the failed node itself, and a `crashed` run must always say where.
+        err = {"name": audit["error"]["node"], "error": audit["error"].get("error")}
     ended = audit.get("recorded_at") or (spans[-1].get("ts") if spans else None)
     first = spans[0] if spans else audit
     run_status, audit = _run_status(rid, spans, audit, err is not None)
