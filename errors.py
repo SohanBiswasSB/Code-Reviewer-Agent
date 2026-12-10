@@ -42,8 +42,36 @@ class ProviderAuthError(ConfigError):
     PermissionError already has two meanings in this graph: "the tenant has not
     enabled this surface" (resolve_tenant, which /run turns into an HTTP 403
     naming the tenant) and "a human did not approve" (execute). A refused key is
-    neither, so it gets its own name. The fix is LMSTUDIO_API_KEY.
+    neither, so it gets its own name. The fix is LMSTUDIO_API_KEY, or
+    OPENAI_API_KEY for a role bound to the hosted OpenAI adapter.
     """
+
+
+class BudgetExceeded(ConfigError):
+    """A run's model calls spent the tenant's token budget (G12, `limits.max_tokens_per_run`).
+
+    Raised by an LLM node BEFORE a call the budget is already spent for, and
+    right AFTER the call that crossed it, so an over-budget run makes no further
+    model call and never reaches the approval gate.
+
+    A ConfigError, and so in `app/graph.py::ESCALATE_ERRORS`: the run takes the
+    failure edge to `audit` as `escalated_on_error` and a human gets the change
+    (invariant 12 -- it can only escalate, never approve). Deliberately NOT a
+    PermissionError like `QuotaExceeded`: that refusal happens at run start,
+    before any evidence is fetched, and is the API's 429. This one happens
+    mid-run, when the evidence is already in hand, so the useful answer is "a
+    human reviews it", not "try later" -- re-running the same change spends the
+    same tokens. The fix, if the budget is wrong, is the tenant's policy.
+
+    `used` and `budget` default so the exception survives a copy or pickle
+    (rebuilt from `args` alone), as `QuotaExceeded` does. The message repeats
+    both numbers: it is what the audit record's `error` carries.
+    """
+
+    def __init__(self, message: str, used: int = 0, budget: int = 0):
+        super().__init__(message)
+        self.used = used
+        self.budget = budget
 
 
 class EvidenceError(ReviewerError, ValueError):

@@ -1,6 +1,6 @@
 """Resolve plugins from env -> the only place providers are chosen.
 
-    LLM_PROVIDER=openai  RETRIEVER=indexed  RERANKER=none
+    LLM_PROVIDER=lmstudio  LLM_PROVIDER_JUDGE=openai  RETRIEVER=indexed  RERANKER=none
     SURFACES=code_review,log_review
     TENANT_STORE=fs
     CRA_PLATFORM=auto    # auto | cuda | mac | cpu | studio -> HOW to run
@@ -25,7 +25,9 @@ import registry
 import surfaces
 from adapters.audit_jsonl import iter_records as iter_audit_records
 from adapters.llm_lmstudio import base_url as lmstudio_base_url
+from adapters.llm_openai import base_url as openai_base_url
 from adapters.platforms import base as _profiles
+from errors import ConfigError
 from ports.interfaces import FENCE_MARKERS
 
 # Imported for their side effect: importing each package runs every
@@ -39,6 +41,25 @@ DEFAULT_SURFACES = "code_review,log_review"
 # Roles an LLM can be bound to. `diagnosis` and `judge` MUST resolve to
 # different models — see ports.LLM and adapters/platforms/base.py.
 LLM_ROLES = ("diagnosis", "judge", "utility")
+# The two roles invariant 2 is about: binding either checks both first.
+INDEPENDENT_ROLES = ("diagnosis", "judge")
+
+DEFAULT_LLM_PROVIDER = "lmstudio"
+# `LLM_PROVIDER=stub` declares the process MODEL-FREE (tests, the gate suite,
+# check.py, doctor's gate check). That declaration wins over any per-role
+# override: a shell configured to run the agent with LLM_PROVIDER_JUDGE=openai
+# must not turn the gate suite into calls against a paid API with a real key.
+OFFLINE_LLM_PROVIDER = "stub"
+
+# Providers whose model ids are NOT profile ids. The profiles name LM Studio
+# catalog models (adapters/platforms/base.py), which mean nothing to a hosted
+# API, so a hosted provider's model per role comes from `<PREFIX>_<ROLE>`, else
+# `<PREFIX>` -- never from the adapter, never defaulted: which hosted model runs
+# (and is billed) is the operator's decision.
+HOSTED_MODEL_ENV = {"openai": "OPENAI_MODEL"}
+
+# Where each server-backed provider is reached, for the audit record.
+_SERVED_AT = {"lmstudio": lmstudio_base_url, "openai": openai_base_url}
 
 
 # ── process-wide providers ───────────────────────────────────────────────────
@@ -75,29 +96,92 @@ def _shared(cls, *env_keys: str):
 
 
 def model_server() -> str | None:
-    """Where the LLM provider is served, for the audit record. None when the
-    provider is not a server (stub) -- a node asking this instead of importing an
-    adapter is the T5/G2 rule, and the record stops naming LM Studio for runs
-    that never touched it."""
-    return lmstudio_base_url() if os.getenv("LLM_PROVIDER", "lmstudio") == "lmstudio" else None
+    """Where the LLM roles are served, for the audit record. None when no role
+    uses a server (stub) -- a node asking this instead of importing an adapter
+    is the T5/G2 rule, and the record stops naming LM Studio for runs that never
+    touched it. With per-role providers, every distinct location, comma-joined."""
+    served = sorted({_SERVED_AT[p]() for p in (llm_provider(r) for r in LLM_ROLES)
+                     if p in _SERVED_AT})
+    return ", ".join(served) or None
+
+
+def llm_provider(role: str) -> str:
+    """The LLM adapter name for `role`: `LLM_PROVIDER_<ROLE>`, else `LLM_PROVIDER`.
+
+    Per role because invariant 2 needs it once a hosted provider is in play: a
+    provider is one model family (OpenAI), so OpenAI for both diagnosis and
+    judge can never be independent -- but an OpenAI judge over a Qwen diagnosis
+    on LM Studio is. `LLM_PROVIDER=stub` (the offline declaration) wins over
+    every per-role value; see OFFLINE_LLM_PROVIDER.
+    """
+    shared = os.getenv("LLM_PROVIDER", DEFAULT_LLM_PROVIDER)
+    if shared == OFFLINE_LLM_PROVIDER:
+        return shared
+    return os.getenv(f"LLM_PROVIDER_{role.upper()}") or shared
+
+
+def llm_model(role: str, provider: str) -> str:
+    """The model id `provider` should run for `role`: the profile's, or a hosted env var.
+
+    Raises KeyError for a profile with no model for the role (as before), and
+    ConfigError for a hosted provider with no model configured -- loud, before
+    any request, rather than a guessed default model.
+    """
+    prefix = HOSTED_MODEL_ENV.get(provider)
+    if prefix is None:
+        model_id = get_models().get(role)
+        if not model_id:
+            raise KeyError(f"profile '{get_profile()}' defines no model for role '{role}'")
+        return model_id
+    model_id = os.getenv(f"{prefix}_{role.upper()}") or os.getenv(prefix)
+    if not model_id:
+        raise ConfigError(
+            f"role '{role}' is bound to the '{provider}' LLM provider, which takes its "
+            f"model from {prefix}_{role.upper()} (or {prefix}); neither is set.")
+    return model_id
+
+
+def llm_binding(role: str) -> tuple[str, str]:
+    """(provider, model id) actually bound for `role` -- what independence is judged on."""
+    if role not in LLM_ROLES:
+        raise ValueError(f"unknown LLM role '{role}'. have: {list(LLM_ROLES)}")
+    provider = llm_provider(role)
+    return provider, llm_model(role, provider)
+
+
+def llm_family(provider: str, model_id: str) -> str:
+    """The model family behind a binding (invariant 2).
+
+    A provider that is ONE family whatever the model is called (OpenAI) says so
+    on its adapter (`PROVIDER_FAMILY`); a provider that serves many families
+    (LM Studio, and the stub standing in for the profile) leaves it None and the
+    model id decides (`adapters/platforms/base.py::model_family`). Read as a
+    plain attribute: an LLM adapter that forgot to declare one fails here,
+    loudly, rather than being assumed independent.
+    """
+    declared = registry.get_adapter("llm", provider).PROVIDER_FAMILY
+    return declared or _profiles.model_family(model_id)
 
 
 def get_llm(role: str = "diagnosis"):
-    """An LLM bound to the model this profile assigns to `role`.
+    """An LLM bound to the model configured for `role`, on that role's provider.
 
     Takes a role rather than returning one shared client, because the design
     needs two DIFFERENT models: independent_review is only independent if the
     judge never shared a reasoning trace — or a model — with the diagnosis.
     Handing back one client for both would make that impossible to guarantee at
     the call site.
+
+    Binding `diagnosis` or `judge` asserts invariant 2 first, over the models
+    actually bound for BOTH roles (`assert_judge_is_independent`). The check
+    lives where the binding happens, so every caller -- the graph, the CLI, the
+    scheduled job, a future entry point -- is held to it, not only the ones
+    that remember to call it at startup (doctor does too).
     """
-    if role not in LLM_ROLES:
-        raise ValueError(f"unknown LLM role '{role}'. have: {list(LLM_ROLES)}")
-    models = get_models()
-    model_id = models.get(role)
-    if not model_id:
-        raise KeyError(f"profile '{get_profile()}' defines no model for role '{role}'")
-    cls = registry.get_adapter("llm", os.getenv("LLM_PROVIDER", "lmstudio"))
+    if role in INDEPENDENT_ROLES:
+        assert_judge_is_independent()
+    provider, model_id = llm_binding(role)
+    cls = registry.get_adapter("llm", provider)
     # The role is passed so the adapter can apply per-role decoding settings
     # (adapters/llm_lmstudio.py::DEFAULT_TEMPERATURE). Every LLM adapter accepts
     # it. There used to be an `except TypeError` retry without `role`, which also
@@ -107,18 +191,34 @@ def get_llm(role: str = "diagnosis"):
 
 
 def assert_judge_is_independent() -> None:
-    """Fail loudly if the active profile points diagnosis and judge at one model.
+    """Fail loudly unless diagnosis and judge are bound to models of different families.
 
-    Cheap, but it guards the invariant the whole review step rests on, and it is
-    the kind of thing a well-meaning profile edit breaks silently.
+    Judged on what is ACTUALLY bound per role -- provider and model id -- not on
+    the profile alone, because with per-role providers the profile no longer
+    says which model runs. Two refusals, both ConfigError (a ValueError):
+
+      * the same model id for both roles, whatever the providers;
+      * the same family (`llm_family`): Qwen grading Qwen, or OpenAI grading
+        OpenAI whatever the two model names are -- a judge from the diagnosis's
+        family exhibits self-preference bias (docs/BEST_PRACTICES.md §7).
+
+    Cheap, but it guards the invariant the whole review step rests on, and a
+    well-meaning profile or env edit breaks it silently otherwise.
     """
-    models = get_models()
-    if models["diagnosis"] == models["judge"]:
-        raise ValueError(
-            f"profile '{get_profile()}' uses the same model "
-            f"({models['diagnosis']}) for diagnosis and judge. independent_review "
-            f"would be reviewing its own output."
-        )
+    d_provider, d_model = llm_binding("diagnosis")
+    j_provider, j_model = llm_binding("judge")
+    if d_model == j_model:
+        raise ConfigError(
+            f"profile '{get_profile()}' uses the same model ({d_model}) for diagnosis "
+            f"({d_provider}) and judge ({j_provider}). independent_review would be "
+            f"reviewing its own output.")
+    d_family, j_family = llm_family(d_provider, d_model), llm_family(j_provider, j_model)
+    if d_family == j_family:
+        raise ConfigError(
+            f"diagnosis ({d_provider}:{d_model}) and judge ({j_provider}:{j_model}) are "
+            f"both the '{d_family}' model family. independent_review needs a judge from "
+            f"a different family (invariant 2): bind one role to another provider "
+            f"(LLM_PROVIDER_JUDGE / LLM_PROVIDER_DIAGNOSIS) or another model.")
 
 
 def get_retriever():
@@ -400,7 +500,8 @@ def registered() -> dict:
     out = registry.list_registered()
     plat = get_platform()
     out["selected"] = {
-        "llm": os.getenv("LLM_PROVIDER", "lmstudio"),
+        "llm": os.getenv("LLM_PROVIDER", DEFAULT_LLM_PROVIDER),
+        "llm_by_role": {role: llm_provider(role) for role in LLM_ROLES},
         "retriever": os.getenv("RETRIEVER", "indexed"),
         "reranker": os.getenv("RERANKER", "none"),
         "tenant_store": os.getenv("TENANT_STORE", "fs"),

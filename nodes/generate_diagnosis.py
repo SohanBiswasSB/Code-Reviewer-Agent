@@ -20,6 +20,7 @@ from __future__ import annotations
 import json as _json
 
 import config
+from nodes._budget import after_call, before_call
 from nodes._render import combine_guard_reports, render_evidence
 from nodes._surface import active_surface, evidence_as_dict, namespace_for
 from schemas.diagnosis import (
@@ -97,8 +98,10 @@ def generate_diagnosis(state: dict, llm=None, retriever=None) -> dict:
     Reads `evidence`, `_checks`, the pinned `_prompts["diagnosis"]` and `_policy`
     (for the retrieval namespace), and the evidence half of `_guard`. Writes
     `diagnosis`, `_retrieved` (the hits WITH the retriever's own scores, which the
-    gate reads) and the combined `_guard` report. Raises ValueError if
-    resolve_tenant did not pin a diagnosis prompt.
+    gate reads), the combined `_guard` report and `_token_usage` (G12). Raises
+    ValueError if resolve_tenant did not pin a diagnosis prompt, and
+    BudgetExceeded if the tenant's `limits.max_tokens_per_run` is spent
+    (nodes/_budget.py; the graph escalates it).
 
     Protects grounding: retrieval is always namespaced to the tenant's codebase
     (invariant 7, G1), evidence is fenced and guarded before the model sees it
@@ -143,10 +146,15 @@ def generate_diagnosis(state: dict, llm=None, retriever=None) -> dict:
     # see schemas.diagnosis.diagnosis_request_schema.
     user_turn, guard_report = render_evidence(
         ev, hits, tenant=state.get("tenant") or "_default", checks=state.get("_checks"))
+    # G12: the tenant's per-run token budget is checked around the call -- never
+    # started once spent, and the run stopped (escalated, G9) if this call
+    # crossed it. Usage is recorded either way, so the audit record can show it.
+    before_call(state, "diagnosis")
     raw = llm.complete(system, user_turn, json_schema=diagnosis_request_schema())
+    usage = after_call(state, "diagnosis", llm)
     diag = _parse_diagnosis(raw, hits)
 
-    out = {"diagnosis": diag, "_retrieved": hits}
+    out = {"diagnosis": diag, "_retrieved": hits, "_token_usage": usage}
     if guard_report is not None:
         # Into state so it reaches the audit record and the trace (G6/T23). A
         # redaction nobody can see happened is indistinguishable from none.

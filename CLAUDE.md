@@ -256,12 +256,32 @@ callers declare `none`), `ENTAILER` (`lexical`|`cross_encoder`),
 `CRA_RUN_LOCK_WAIT_S` (default 3600), `CRA_BREAKER_FAILURES` (default 3; 0 disables)
 and `CRA_BREAKER_COOLDOWN_S` (default 60), `CRA_API_KEYS_FILE`, `CRA_API_RATE_PER_MIN`
 (default 30), `CRA_CREDENTIALS` (default `env`), `CRA_NOTIFIER` (`log`|`webhook`) and
-`CRA_NOTIFY_WEBHOOK_URL`.
+`CRA_NOTIFY_WEBHOOK_URL`; GitHub: `GITHUB_API_URL`, `GITHUB_OAUTH_URL`,
+`CRA_GITHUB_TIMEOUT_S` (20), `CRA_GITHUB_RETRIES` (2, reads only),
+`CRA_OAUTH_STATE_SECRET` (>= 32 chars), `GITHUB_OAUTH_CLIENT_ID` / `_SECRET`,
+`GITHUB_OAUTH_REDIRECT_URI`, `GITHUB_OAUTH_SCOPE` (`public_repo`); logs:
+`CRA_LOG_BUCKET`, `CRA_LOG_PREFIX` (`daily`; policy `codebase.logs` wins); OpenAI:
+`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL[_<ROLE>]`, `LLM_PROVIDER_<ROLE>`.
 
 **The API is authenticated** (G3/G13, 2026-12-10): every /v1 route needs
 `Authorization: Bearer <key>`; keys are stored hashed and each names the tenants it may
 run and approve for. No keys configured = every call 401 -- there is no off switch, by
 design. Per-tenant run quotas live in the surface block (`limits`).
+
+**A review can post as the approver** (G3/invariant 8): `POST /v1/auth/github/start`
+(approve permission, run at the gate) returns GitHub's authorize URL with an HMAC-signed,
+single-use, 10-minute `state`; `GET /v1/auth/github/callback` stores the approver's token
+on the paused run. Only the linker may then approve the post. The token never reaches
+the audit record, logs, traces, live snapshots or responses -- but the checkpoint holds
+it, so the checkpoint store is sensitive.
+
+**Providers per role and a token budget:** `LLM_PROVIDER_<ROLE>` falls back to
+`LLM_PROVIDER` (`LLM_PROVIDER=stub` overrides every role, so offline stays offline).
+Invariant 2 is checked on what is actually bound, across providers, every time a
+diagnosis or judge LLM is built: OpenAI is ONE family, so it cannot be both.
+`limits.max_tokens_per_run` (surface block): a spent budget never starts a call, the
+call that crosses it escalates (`BudgetExceeded` -> `escalated_on_error`); the audit
+record carries `token_usage`.
 
 **One run at a time per machine** (T29, `app/run_lock.py`): every entry point that
 computes takes `run_lock(what)` around its model work -- never around a human's
@@ -396,11 +416,16 @@ writes an approved review to `var/reviews/`. Selected per surface by
 `tools/codebase.codebase_root` — shared by ingest and the source, so they never
 disagree.
 
-**Stubbed deliberately and visibly** (`NotImplementedError`, never fake success): the
-four network calls in `tools/github_client.py` (the `EvidenceSource` / `ActionSink`
-adapters around it are real), the S3 read in `adapters/source_s3logs.py` (inject
-`reader=` and the rest of the pipeline runs — that is how the 200k-line figure was
-measured), `adapters/llm_openai.py`, and `jobs/daily_log_review.py`.
+**No longer stubbed (2026-12-10):** the four GitHub calls (`tools/github_client.py`:
+PR + files, check runs, comment, label -- paginated, GETs retried, the comment POST
+never retried: a timeout is `PostInDoubt`, so the G7 key stays pending), the S3 read
+(`S3LogSource` streams the day's CloudWatch export, gzip or plain, bounded memory),
+`adapters/llm_openai.py` (role-bound, shares `with_retry` and the breaker), and
+`jobs/daily_log_review.py` (per tenant on the durable checkpointer; leaves gate pauses
+for a human and notifies; idempotent per (tenant, date), thread `daily-<tenant>-<date>`;
+refuses without DATABASE_URL; exits 0/1/2/75). A real first use needs the user's
+setup: a GitHub App/OAuth app + `CRA_OAUTH_STATE_SECRET`, the log bucket + a read-only
+IAM role, `OPENAI_API_KEY` + a model per role.
 **There is no GitLab adapter at all** — it is named in the docs as what the port exists
 to make swappable, not as a stub. `generate_diagnosis` and `independent_review` have
 offline stub paths that model a *grounded* diagnosis so the pipeline runs end to end

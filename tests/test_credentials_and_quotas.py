@@ -164,7 +164,12 @@ def test_only_this_tenant_and_surface_are_counted_and_refusals_are_not():
     ({"runs_per_huor": 5}, "not a limit this service enforces"),
     ({"runs_per_hour": 0}, "whole number >= 1"),
     ({"runs_per_hour": True}, "whole number >= 1"),
-    ({"max_tokens_per_run": 1000}, "not a limit this service enforces"),
+    # G12's token budget is enforced now (nodes/_budget.py), so it is accepted --
+    # but only as a positive whole number; its misspelling is still refused.
+    ({"max_tokens_per_runs": 1000}, "not a limit this service enforces"),
+    ({"max_tokens_per_run": 0}, "whole number >= 1"),
+    ({"max_tokens_per_run": -5}, "whole number >= 1"),
+    ({"max_tokens_per_run": "1000"}, "whole number >= 1"),
     ("5/h", "must be an object"),
 ])
 def test_a_malformed_limit_is_refused_not_ignored(limits, fragment):

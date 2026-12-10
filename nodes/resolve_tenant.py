@@ -49,7 +49,7 @@ from datetime import UTC, datetime, timedelta
 
 import config
 from errors import ConfigError, QuotaExceeded
-from schemas.policy import LIMIT_WINDOWS_S, is_comment_key, policy_errors
+from schemas.policy import LIMIT_WINDOWS_S, policy_errors
 
 DEFAULT_TENANT = "_default"
 
@@ -110,7 +110,10 @@ def enforce_limits(tenant: str, surface: str, limits: dict | None, *, now: datet
     Retry-After is when enough of the oldest counted runs leave the window for
     one more to fit -- the soonest the same request can succeed, not a guess.
     """
-    limits = {k: v for k, v in (limits or {}).items() if not is_comment_key(k)}
+    # Only the run QUOTAS are counted here; `max_tokens_per_run` caps one run's
+    # model calls and is enforced around each call (nodes/_budget.py). Comment keys
+    # and unknown keys never reach this point (policy_errors refused the latter).
+    limits = {k: v for k, v in (limits or {}).items() if k in LIMIT_WINDOWS_S}
     if not limits:
         return
     now = now or datetime.now(UTC)

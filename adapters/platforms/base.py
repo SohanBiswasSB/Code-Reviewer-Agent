@@ -23,6 +23,7 @@ Two roles must never vary by machine, for correctness rather than taste:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 
 # Pinned across every profile and every platform. Changing either invalidates
@@ -61,6 +62,37 @@ EMBEDDING_GB = 0.25          # 300M at QAT 4-bit, 229 MB on disk; bge-m3 assumed
 # Tied to EMBEDDING_MODEL: a new embedder means re-measuring this too.
 MEASURED_COSINE_FLOOR = 0.70
 RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"    # in-process cross-encoder, never an LM Studio call
+
+
+# ── model families (invariant 2) ─────────────────────────────────────────────
+# A model line whose leading name is not its family's. An ALLOWLIST of lines
+# someone has actually met, like ROLE_PREFIXES in llm_lmstudio: each entry makes
+# the independence check refuse MORE pairs, never fewer, so a missing entry is
+# the only way it errs. `gpt`/`o1`... map to `openai` so an OpenAI judge cannot
+# grade OpenAI open weights served by LM Studio (`openai/gpt-oss-20b`).
+FAMILY_ALIASES = {
+    "ministral": "mistral", "mixtral": "mistral", "codestral": "mistral",
+    "devstral": "mistral", "magistral": "mistral",
+    "codegemma": "gemma", "codellama": "llama", "meta": "llama", "qwq": "qwen",
+    "gpt": "openai", "chatgpt": "openai", "o1": "openai", "o3": "openai", "o4": "openai",
+}
+
+
+def model_family(model_id: str) -> str:
+    """The family a model id belongs to: `qwen/qwen3.8-27b` -> `qwen`, `gpt-4.1` -> `openai`.
+
+    The last path part's first `-`/`_` token, with its trailing version digits
+    removed, then FAMILY_ALIASES. Stripping the version is the fix for the hole
+    the MAC_MAX note below records: the old rule kept `qwen3.8` and `qwen3`
+    apart, so a Qwen judge passed as independent of a Qwen diagnosis. Errs
+    towards "same family" on purpose -- a false "same" is a loud startup
+    refusal, a false "different" is a judge quietly grading its own family.
+    Hosted providers whose models are one family whatever their names declare
+    it on the adapter instead (`PROVIDER_FAMILY`, see config.llm_family).
+    """
+    head = re.split(r"[-_]", model_id.split("/")[-1].lower())[0]
+    stem = re.sub(r"[\d.]+$", "", head) or head
+    return FAMILY_ALIASES.get(head) or FAMILY_ALIASES.get(stem) or stem
 
 
 @dataclass(frozen=True)
@@ -109,12 +141,12 @@ class ModelSet:
                 + EMBEDDING_GB)
 
     def families_are_independent(self) -> bool:
-        """Cheap structural check that the judge is not from the diagnosis family."""
-        def fam(model_id: str) -> str:
-            """First `-`/`_` token of the id's last path part: `qwen/qwen3-4b` -> qwen3."""
-            tail = model_id.split("/")[-1]
-            return tail.split("-")[0].split("_")[0].lower()
-        return fam(self.diagnosis) != fam(self.judge)
+        """Cheap structural check that the judge is not from the diagnosis family.
+
+        Profile ids only; `config.assert_judge_is_independent` applies the same
+        `model_family` to the models ACTUALLY bound per role, across providers.
+        """
+        return model_family(self.diagnosis) != model_family(self.judge)
 
 
 # ── the profiles ─────────────────────────────────────────────────────────────
@@ -170,10 +202,11 @@ MAC_RESIDENT = ModelSet(
 # The cost is 26B -> 14B on the diagnosis role. A model that cannot emit valid
 # JSON at temperature 0 is not delivering 26B of quality to this pipeline.
 #
-# NOT qwen/qwen3.8-27b, which is also on disk: `families_are_independent()` splits
-# on the first "-", so it reads as family "qwen3.8" against the judge's "qwen3"
-# and PASSES the independence check while both are Qwen. That is the same weakness
-# as T26 and must be fixed before that model is safe to select here.
+# NOT qwen/qwen3.8-27b, which is also on disk: `families_are_independent()` used to
+# split on the first "-" only, so it read as family "qwen3.8" against the judge's
+# "qwen3" and PASSED the independence check while both are Qwen -- the same
+# weakness as T26. `model_family` now strips the version (both read "qwen"), so
+# that pairing is refused; a Qwen diagnosis here still needs a non-Qwen judge.
 MAC_MAX = ModelSet(
     diagnosis="mistralai/ministral-3-14b-reasoning",
     judge="qwen3-4b",                         # small on purpose: it only writes reasoning text

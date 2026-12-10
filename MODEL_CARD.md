@@ -23,14 +23,17 @@ real data** — never the LLM's own verdict. Anything actionable pauses for a hu
 | Writes are attributed to the approver | `execute()` uses the approving visitor's own OAuth token; a shared token is a fallback only |
 | No LLM ever emits the decision | `independent_review` uses the model's text as documentation; `ReviewResult.decision` is computed |
 
-The `execute` guard and the four booleans are covered by 58 regression tasks at
+The `execute` guard and the four booleans are covered by 61 regression tasks at
 a permanent 100% bar (`python -m eval.harness`). Six of those are the
 **malformed-response** gates: a model reply that cannot be parsed must escalate,
 never crash the node — a parse bug that raised would not take the failure edge
 (only classified errors do, G9), so it would kill the run. Four are the **G7**
 gates: the same approved action twice posts once, the repeat is marked a
 duplicate, a ledger hit never stands in for the approval guard, and a changed
-action still posts.
+action still posts. Three are the **G12** token-budget gates: within budget the
+gate decides as ever, the call that crosses `limits.max_tokens_per_run` stops the
+run before the decision, and a spent budget never starts the call -- an
+over-budget run escalates, never executes.
 
 The four booleans are `groundedness_ok` (the cited id was really retrieved, and
 its calibrated relevance clears the tenant's bar), `entailment_ok` (the claim

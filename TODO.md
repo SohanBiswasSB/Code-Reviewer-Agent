@@ -15,15 +15,15 @@ Re-checked against the code, not only the boxes below.
   T16).
 - **Partly done:** T10 (MilesOne's bar carried over, not measured) · T13 (built, off on
   measurement) · T20 (few-shot + prompt eval left) · T28 (capture in place) · T31
-  (packaging shipped, host profile left) · G12 (token budgets left) · T22 is closed
-  with a caveat (see its entry).
+  (packaging shipped, host profile left) · T22 is closed with a caveat (see its entry).
 - **Open:** **T32** re-measure the entailment bar (needs the models) · G10 · G17.
 - **Closed 2026-12-10:** T29 run lock · T30 API tests · G3 caller auth + credentials ·
   G7 idempotency · G9 failure edges + breaker · G13 approver authZ + notifier · G15
   policy/prompt cache · G16 one-shot jobs; T3's restart half proven on Postgres.
-- **Stubbed on purpose** (CLAUDE.md "Stubbed deliberately"): the four GitHub network
-  calls, the S3 read, `adapters/llm_openai.py`, `jobs/daily_log_review.py`. PR-comment
-  mode therefore does not work yet; local review (`var/reviews/`) does.
+- **Un-stubbed 2026-12-10:** the four GitHub calls + OAuth (a review posts as the
+  approver), the S3 read, `adapters/llm_openai.py` with per-role providers,
+  `jobs/daily_log_review.py`; G12's per-run token budget. Each needs the user's
+  credentials on first real use. Gates 61/61.
 
 ---
 
@@ -1031,7 +1031,7 @@ version into the checkpoint `[x]` (`_policy_version` / `_prompt_version`, pinned
 outcome `escalated_on_error`, and a circuit breaker in `with_retry`) ·
 G10 corrective-RAG loop cap `[ ]` (there is no corrective loop yet, so nothing to cap) ·
 G11 policy schema validation `[x]` (gate + router keys, `schemas/policy.py`) ·
-G12 budgets/rate limits `[~]` (run quotas + per-caller rate limit; token budgets left) ·
+G12 budgets/rate limits `[x]` (run quotas, per-caller rate limit, `max_tokens_per_run`) ·
 G13 Notifier + approver authZ `[x]` ·
 G14 prompt inheritance `[x]` (closed by T16: tenant prompts compose onto `_default`, and
 `test_every_tenant_keeps_every_org_guardrail` pins it) · G15 prompt/policy cache `[x]` (2026-12-10, mtime-keyed, `adapters/tenant_fs.py`) ·

@@ -140,6 +140,10 @@ def build_record(state: dict, outcome: str) -> dict:
         # G7: the action's idempotency key, and whether this run posted it or
         # found it already posted (`duplicate`, nothing sent). Absent before execute.
         "idempotency": state.get("_idempotency"),
+        # G12: model tokens used against limits.max_tokens_per_run -- {budget,
+        # prompt/completion/total_tokens, calls[{role, model, tokens}]}, counts
+        # only. A run STOPPED by the budget names its final count in `error`.
+        "token_usage": state.get("_token_usage"),
     }
 
     record["gates"] = _gates(state.get("_policy") or {})

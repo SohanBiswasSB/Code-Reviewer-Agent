@@ -477,6 +477,107 @@ def _temperature_for(role: str | None) -> float:
     return DEFAULT_TEMPERATURE.get(role or "", 0.0)
 
 
+def usage_of(resp) -> dict[str, int] | None:
+    """The reply's token accounting as plain ints, or None when the server sent none.
+
+    `{"prompt_tokens", "completion_tokens", "total_tokens"}`. Read by every
+    chat adapter after a call: into the activity record, and onto the adapter as
+    `last_usage`, which the LLM nodes add to the run's G12 token budget
+    (nodes/_budget.py). A reply without usage (some OpenAI-compatible servers)
+    or with non-integer counts is None, never a guessed zero -- the budget
+    treats "unreported" differently from "free".
+    """
+    usage = getattr(resp, "usage", None)
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if isinstance(prompt, bool) or isinstance(completion, bool) \
+            or not isinstance(prompt, int) or not isinstance(completion, int):
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
+
+
+def chat_kwargs(system: str, user: str, *, temperature: float, max_tokens: dict[str, int],
+                json_schema: dict | None) -> dict:
+    """The chat-completions arguments both OpenAI-wire adapters send, model excepted.
+
+    `max_tokens` is `{param_name: value}` because the two servers name the cap
+    differently (LM Studio `max_tokens`; OpenAI's current `max_completion_tokens`).
+    `json_schema` becomes a strict `response_format` -- structure only, never
+    content (CLAUDE.md); the caller passes a schema its server accepts in strict
+    mode (adapters/llm_openai.py rewrites optional fields for OpenAI's rules).
+    """
+    kwargs: dict = {
+        "messages": [
+            {"role": "system", "content": system},
+            # The untrusted material (diff, log lines, issue text) arrives in
+            # the USER turn, never the system turn. System content is trusted
+            # operator instruction; evidence must never carry that authority.
+            {"role": "user", "content": user},
+        ],
+        "temperature": temperature,
+        **max_tokens,
+    }
+    if json_schema is not None:
+        kwargs["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": json_schema.get("title", "response"),
+                "schema": json_schema,
+                "strict": True,
+            },
+        }
+    return kwargs
+
+
+@dataclass(frozen=True)
+class ChatCall:
+    """Who is calling which model, for the activity record, the trace and the retries.
+
+    One value so the three cannot disagree. `service` is the activity log's
+    `target_service` (`lmstudio`, `openai`); `max_tokens` is the reply cap as
+    configured, recorded whatever the server calls the parameter.
+    """
+
+    service: str
+    role: str | None
+    model: str
+    temperature: float
+    max_tokens: int
+    structured: bool = False
+
+
+def logged_chat(call: ChatCall, system: str, user: str, create: Callable[[], object],
+                details: Callable[[], dict] | None = None) -> tuple[str, dict[str, int] | None]:
+    """Run one chat completion the way every chat adapter must: returns (text, usage).
+
+    Shared by `LMStudioLLM` and `adapters/llm_openai.py::OpenAILLM`, so both
+    get exactly one retry policy (`with_retry`: transient failures only, the
+    one process-wide circuit breaker), one activity record per call (model,
+    duration, token counts, finish reason; the error and traceback when it
+    fails) and one `llm.call` trace span with the prompt HASH -- prompt TEXT
+    only under CRA_TRACE_PROMPTS=1. Prompt text is never logged: it carries
+    evidence. `create` sends the request; `details`, called after it succeeds,
+    adds adapter-specific metadata (LM Studio's resolved model id).
+    """
+    prompt_sha = hash_text(f"{system}\n{user}")
+    metadata = {"model": call.model, "temperature": call.temperature,
+                "max_tokens": call.max_tokens, "structured": call.structured,
+                "prompt_chars": len(system) + len(user), "prompt_sha": prompt_sha}
+    with ActivityLogger("external_api", f"chat.{call.role or 'llm'}",
+                        target_service=call.service, metadata=metadata) as alog, \
+            _trace_call(call.role, call.model, prompt_sha, system, user):
+        resp = with_retry(create, what="completion", role=call.role, model=call.model)
+        for key, value in (details() if details is not None else {}).items():
+            alog.add_metadata(key, value)
+        usage = usage_of(resp)
+        if usage is not None:
+            alog.add_metadata("prompt_tokens", usage["prompt_tokens"])
+            alog.add_metadata("completion_tokens", usage["completion_tokens"])
+        alog.add_metadata("finish_reason", getattr(resp.choices[0], "finish_reason", None))
+        return resp.choices[0].message.content or "", usage
+
+
 def _trace_call(role, model, prompt_sha: str, system: str, user: str):
     """A trace span per model call: role, model, prompt HASH -- and the prompt
     text only under CRA_TRACE_PROMPTS=1 (docs/DATA_STORAGE.md, Layer 2).
@@ -493,13 +594,47 @@ def _trace_call(role, model, prompt_sha: str, system: str, user: str):
     return registry.provider("tracer").span("llm.call", **attrs)
 
 
+class BoundChatModel:
+    """One model bound to one role, the way every OpenAI-wire chat adapter holds it.
+
+    The base of `LMStudioLLM` and `adapters/llm_openai.py::OpenAILLM`, so the two
+    cannot drift on what invariant 2 and G12 rest on: the model is fixed at
+    construction (one instance can never serve two roles), temperature is per
+    role (`_temperature_for`), `CRA_MAX_TOKENS` (default 2048) caps the reply, and
+    the last call's usage is kept as `last_usage` for the token budget
+    (nodes/_budget.py; None before a call or when the server reported none).
+    Nothing here touches the network; `client()` is each adapter's own.
+    """
+
+    def __init__(self, model: str, role: str | None, url: str):
+        """Bind `model` to `role` against the server at `url`."""
+        self.model = model
+        self.role = role
+        self.base_url = url
+        self.temperature = _temperature_for(role)
+        # Leave room for the response inside the platform's context budget.
+        self.max_tokens = int(os.getenv("CRA_MAX_TOKENS", "2048"))
+        self._client = None
+        self.last_usage: dict[str, int] | None = None
+
+    def chat_call(self, service: str, structured: bool) -> ChatCall:
+        """This binding as the `ChatCall` `logged_chat` records and retries under."""
+        return ChatCall(service, self.role, self.model, self.temperature, self.max_tokens,
+                        structured=structured)
+
+
 @adapter("llm", "lmstudio")
-class LMStudioLLM:
+class LMStudioLLM(BoundChatModel):
     """One bound local model.
 
     Temperature is PER ROLE and 0.0 for every role by default; see
     DEFAULT_TEMPERATURE for the measurement that settled it.
     """
+
+    # Invariant 2: LM Studio serves models of MANY families, so the provider says
+    # nothing about independence -- the bound model id does
+    # (adapters/platforms/base.py::model_family). Contrast OpenAILLM.
+    PROVIDER_FAMILY: str | None = None
 
     def __init__(self, model: str, role: str | None = None):
         """Bind one model id to one role; nothing touches the network yet.
@@ -511,13 +646,7 @@ class LMStudioLLM:
         LM Studio's load setting, not this client's.) `CRA_MAX_TOKENS` (default
         2048) caps the reply.
         """
-        self.model = model
-        self.role = role
-        self.base_url = base_url()
-        self.temperature = _temperature_for(role)
-        # Leave room for the response inside the platform's context budget.
-        self.max_tokens = int(os.getenv("CRA_MAX_TOKENS", "2048"))
-        self._client = None
+        super().__init__(model, role, base_url())
         self._resolved: str | None = None
 
     def client(self):
@@ -559,55 +688,22 @@ class LMStudioLLM:
         fixes the reply's structure and nothing about what goes inside a string.
         Transient failures are retried by `with_retry`; an id that resolves to no
         single served model raises `LookupError` on the first attempt. Returns ""
-        when the server sends no content.
+        when the server sends no content. The call itself -- retries, breaker,
+        activity record, trace span, usage -- is `logged_chat`, shared with the
+        OpenAI adapter; the reply's usage is kept as `last_usage` (G12).
         """
-        kwargs: dict = {
-            "messages": [
-                {"role": "system", "content": system},
-                # The untrusted material (diff, log lines, issue text) arrives in
-                # the USER turn, never the system turn. System content is trusted
-                # operator instruction; evidence must never carry that authority.
-                {"role": "user", "content": user},
-            ],
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-        }
-        if json_schema is not None:
-            kwargs["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": json_schema.get("title", "response"),
-                    "schema": json_schema,
-                    "strict": True,
-                },
-            }
+        kwargs = chat_kwargs(system, user, temperature=self.temperature,
+                             max_tokens={"max_tokens": self.max_tokens},
+                             json_schema=json_schema)
         # The model-id lookup is INSIDE the retried call. It is a network round
         # trip too, and for the judge it happens minutes into a run, right after
         # the diagnosis: outside the retry, one busy moment of LM Studio there
         # threw the whole run away (and, with no failure edges, its record).
-        # One activity record per call: which model, how long, how many tokens,
-        # and -- when it fails after its retries -- the error and traceback.
-        # Prompt TEXT is never logged: it carries evidence.
-        prompt_sha = hash_text(f"{system}\n{user}")
-        with ActivityLogger("external_api", f"chat.{self.role or 'llm'}",
-                            target_service="lmstudio",
-                            metadata={"model": self.model, "temperature": self.temperature,
-                                      "max_tokens": self.max_tokens,
-                                      "structured": json_schema is not None,
-                                      "prompt_chars": len(system) + len(user),
-                                      "prompt_sha": prompt_sha}) as alog, \
-                _trace_call(self.role, self.model, prompt_sha, system, user):
-            resp = with_retry(
-                lambda: self.client().chat.completions.create(
-                    model=self.resolved_model(), **kwargs),
-                what="completion", role=self.role, model=self.model)
-            alog.add_metadata("resolved_model", self._resolved)
-            usage = getattr(resp, "usage", None)
-            if usage is not None:
-                alog.add_metadata("prompt_tokens", getattr(usage, "prompt_tokens", None))
-                alog.add_metadata("completion_tokens", getattr(usage, "completion_tokens", None))
-            alog.add_metadata("finish_reason", getattr(resp.choices[0], "finish_reason", None))
-            return resp.choices[0].message.content or ""
+        text, self.last_usage = logged_chat(
+            self.chat_call("lmstudio", structured=json_schema is not None), system, user,
+            lambda: self.client().chat.completions.create(model=self.resolved_model(), **kwargs),
+            details=lambda: {"resolved_model": self._resolved})
+        return text
 
     def __repr__(self) -> str:  # shows up in doctor output and tracebacks
         return f"LMStudioLLM(model={self.model!r}, base_url={self.base_url!r})"

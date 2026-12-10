@@ -18,6 +18,7 @@ import pytest
 import config
 from adapters import llm_lmstudio
 from adapters.embed_lmstudio import LMStudioEmbedder
+from adapters.llm_openai import OpenAILLM
 from adapters.platforms import base
 from app import doctor
 from app import main as api
@@ -35,6 +36,11 @@ def _pin_platform(monkeypatch):
     """One platform and profile for every test, so model ids never depend on the host."""
     monkeypatch.setenv("CRA_PLATFORM", "cuda")
     monkeypatch.setenv("CRA_PROFILE", "portable")
+    # And no per-role provider or hosted model leaking in from a configured shell.
+    for role in config.LLM_ROLES:
+        monkeypatch.delenv(f"LLM_PROVIDER_{role.upper()}", raising=False)
+        monkeypatch.delenv(f"OPENAI_MODEL_{role.upper()}", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
 
 
 def test_roles_bind_to_distinct_models():
@@ -71,6 +77,82 @@ def test_independence_assertion_catches_a_collapsed_profile(monkeypatch):
     monkeypatch.setenv("CRA_PROFILE", "collapsed")
     with pytest.raises(ValueError, match="same model"):
         config.assert_judge_is_independent()
+
+
+# ── per-role providers and invariant 2 across them ───────────────────────────
+def _profile(monkeypatch, name: str, diagnosis: str, judge: str) -> None:
+    """Register and select a profile with these two ids on the pinned cuda platform."""
+    monkeypatch.setitem(base.PROFILES, name, base.ModelSet(
+        diagnosis=diagnosis, judge=judge, utility="u",
+        weights_gb={"diagnosis": 1.0, "judge": 1.0}))
+    monkeypatch.setattr(config.registry.get_adapter("platform", "cuda"), "profiles",
+                        ("portable", name))
+    monkeypatch.setenv("CRA_PROFILE", name)
+
+
+def test_an_openai_judge_over_an_lm_studio_diagnosis_is_independent(monkeypatch):
+    """The shape per-role providers exist for: OpenAI grades a Qwen diagnosis."""
+    monkeypatch.setenv("LLM_PROVIDER", "lmstudio")
+    monkeypatch.setenv("LLM_PROVIDER_JUDGE", "openai")
+    monkeypatch.setenv("OPENAI_MODEL_JUDGE", "gpt-4.1")
+    config.assert_judge_is_independent()
+    assert isinstance(config.get_llm("judge"), OpenAILLM)
+    diagnosis = config.get_llm("diagnosis")
+    assert isinstance(diagnosis, llm_lmstudio.LMStudioLLM)
+    assert diagnosis.model == "qwen2.5-coder-7b-instruct"
+
+
+def test_openai_for_both_roles_is_refused_whatever_the_model_names(monkeypatch):
+    """One provider is one family: two different OpenAI models are still not independent,
+    and binding EITHER role refuses -- before any call or any key is needed."""
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_MODEL_DIAGNOSIS", "gpt-4.1")
+    monkeypatch.setenv("OPENAI_MODEL_JUDGE", "o3-mini")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ConfigError, match="'openai' model family"):
+        config.assert_judge_is_independent()
+    for role in ("diagnosis", "judge"):
+        with pytest.raises(ConfigError, match="invariant 2"):
+            config.get_llm(role)
+
+
+def test_openai_open_weights_on_lm_studio_cannot_be_graded_by_openai(monkeypatch):
+    """`openai/gpt-oss-20b` served locally is still the OpenAI family."""
+    _profile(monkeypatch, "oss", "openai/gpt-oss-20b", "gemma-4-e4b")
+    monkeypatch.setenv("LLM_PROVIDER", "lmstudio")
+    monkeypatch.setenv("LLM_PROVIDER_JUDGE", "openai")
+    monkeypatch.setenv("OPENAI_MODEL_JUDGE", "gpt-4.1")
+    with pytest.raises(ConfigError, match="'openai' model family"):
+        config.assert_judge_is_independent()
+
+
+def test_two_qwen_generations_are_one_family(monkeypatch):
+    """The MAC_MAX note's hole: `qwen3.8` vs `qwen3` used to read as two families."""
+    _profile(monkeypatch, "qwens", "qwen/qwen3.8-27b", "qwen3-4b")
+    assert not base.PROFILES["qwens"].families_are_independent()
+    with pytest.raises(ConfigError, match="'qwen' model family"):
+        config.assert_judge_is_independent()
+
+
+def test_the_offline_declaration_wins_over_a_per_role_provider(monkeypatch):
+    """A shell set up with LLM_PROVIDER_JUDGE=openai must not make the gate suite or
+    a test (both LLM_PROVIDER=stub) call a paid API."""
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    monkeypatch.setenv("LLM_PROVIDER_JUDGE", "openai")
+    assert config.llm_provider("judge") == "stub"
+    assert type(config.get_llm("judge")).__name__ == "StubLLM"
+
+
+def test_providers_fall_back_per_role_and_the_record_names_each_server(monkeypatch):
+    """Unset roles use LLM_PROVIDER; the audit's model_server names every location."""
+    monkeypatch.setenv("LLM_PROVIDER", "lmstudio")
+    monkeypatch.setenv("LLM_PROVIDER_JUDGE", "openai")
+    monkeypatch.setenv("LMSTUDIO_BASE_URL", "http://studio:1234/v1")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    assert [config.llm_provider(r) for r in config.LLM_ROLES] == [
+        "lmstudio", "openai", "lmstudio"]
+    assert config.model_server() == "http://studio:1234/v1, https://api.openai.com/v1"
+    assert config.registered()["selected"]["llm_by_role"]["judge"] == "openai"
 
 
 def test_diagnosis_runs_deterministic_by_default():

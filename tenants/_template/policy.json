@@ -25,7 +25,9 @@
     "limits": {
       "_comment": "G12. Run quotas for THIS surface, counted from the audit store at run start (resolve_tenant); over quota the run is refused before any model call (HTTP 429 + Retry-After). Whole numbers >= 1; omit a key (or the block) for no limit. Only these keys exist: an unknown one is refused, never ignored.",
       "runs_per_hour": 20,
-      "runs_per_day": 100
+      "runs_per_day": 100,
+      "_max_tokens_per_run": "G12. Caps ONE run: prompt + completion tokens summed over its model calls (diagnosis + judge), from each call's reported usage. Checked around every call: a call is never started once the budget is spent, and the call that crosses it stops the run, which escalates to a human (outcome escalated_on_error; the audit record shows tokens used vs this budget). It never approves. Whole number >= 1; omit for no budget. A provider that reports no usage cannot be metered, so a budgeted run on it escalates. Size it from token_usage in your audit records.",
+      "max_tokens_per_run": 50000
     }
   }
 }

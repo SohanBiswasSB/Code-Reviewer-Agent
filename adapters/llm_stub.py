@@ -42,6 +42,25 @@ _SNIPPET = re.compile(r"^- id=(?P<id>\S+) relevance=(?P<score>\S+) :: (?P<text>.
                       re.MULTILINE)
 
 
+# Characters per "token" for the stub's usage. Not a tokenizer and not meant to
+# be one: a fixed rule, so the same prompt always reports the same count and the
+# gate suite stays byte-identical across machines.
+CHARS_PER_TOKEN = 4
+
+
+def _usage(system: str, user: str, reply: str) -> dict[str, int]:
+    """Deterministic usage in the shape a real reply's `usage` has (`usage_of`).
+
+    G12's budget (nodes/_budget.py) is summed from what each call reports, so an
+    offline stub that reported nothing would make every budgeted run fail
+    closed and leave the budget untestable without a model server.
+    """
+    prompt = -(-(len(system) + len(user)) // CHARS_PER_TOKEN)      # ceiling division
+    completion = -(-len(reply) // CHARS_PER_TOKEN)
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
+
+
 @adapter("llm", "stub")
 class StubLLM(LLM):
     """Offline stand-in. `LLM_PROVIDER=stub`, or injected directly in a test.
@@ -51,10 +70,18 @@ class StubLLM(LLM):
     everything off the user prompt, which is where the evidence is rendered.
     """
 
+    # Invariant 2: the stub stands in for the PROFILE's models, so independence is
+    # judged on the bound model id, exactly as for LM Studio -- a collapsed
+    # profile is refused offline too.
+    PROVIDER_FAMILY: str | None = None
+
     def __init__(self, model: str = "stub", role: str | None = None):
         """Same constructor shape as the real adapters, so `config.get_llm` builds it."""
         self.model = model
         self.role = role
+        # Deterministic token accounting for every reply (see `_usage`), so the
+        # G12 budget is testable offline exactly as against a real server.
+        self.last_usage: dict[str, int] | None = None
         # Resolved the same way the real adapter does, so the stub is a faithful
         # stand-in rather than a thing with its own settings. A test asserting
         # per-role temperature should not have to care which provider is active.
@@ -66,9 +93,9 @@ class StubLLM(LLM):
         Keyed on `json_schema` rather than on `self.role`, so a directly-injected
         stub behaves correctly without anyone remembering to name its role.
         """
-        if json_schema is None:
-            return self._judge(user)
-        return self._diagnosis(user)
+        reply = self._judge(user) if json_schema is None else self._diagnosis(user)
+        self.last_usage = _usage(system, user, reply)
+        return reply
 
     # ── the two roles ────────────────────────────────────────────────────────
     def _diagnosis(self, user: str) -> str:

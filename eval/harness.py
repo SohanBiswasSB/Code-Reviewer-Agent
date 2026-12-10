@@ -21,6 +21,7 @@ import sys
 from adapters.action_sinks import PRCommentSink
 from adapters.input_guard import RegexInputGuard
 from adapters.retriever_hybrid import HybridRetriever
+from errors import BudgetExceeded, ConfigError
 from eval.tasks import (
     CLASSIFY_TASKS,
     GATE_TASKS,
@@ -324,8 +325,74 @@ def gate_idempotency(rec: Recorder) -> None:
     rec.check("execute", "a_changed_action_still_posts", "2", str(len(sink.calls)))
 
 
+# ── G12: an over-budget run escalates, never executes ────────────────────────
+class CountingJudge:
+    """A judge that counts its calls and reports a fixed 15 tokens of usage each.
+
+    Fixed usage, so each budget below sits at a known distance from what the
+    call costs; counted calls, so "never started" is checked, not assumed.
+    """
+
+    model = "gate-judge"
+
+    def __init__(self):
+        """No calls yet, and so no usage."""
+        self.calls = 0
+        self.last_usage = None
+
+    def complete(self, *_args, **_kwargs):
+        """Free text, as a judge returns; the gate ignores it (invariant 1)."""
+        self.calls += 1
+        self.last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        return "[gate-suite] judge reasoning; no verdict."
+
+
+def _budget_outcome(budget: int, used: int) -> str:
+    """Run the gate under `budget` with `used` tokens already spent: what happened.
+
+    `approve/1 call` is an ordinary run. `stopped`/`refused` mean BudgetExceeded
+    was raised -- after the call, or instead of it -- and that it is a
+    ConfigError, the family app/graph.py's failure edge escalates (the graph
+    test pins the routing; this suite never loads the graph). Either way the
+    node returned nothing, so no `proposed_action` exists to approve or post.
+    """
+    hits = [{"id": "iss-1", "score": 0.9,
+             "text": "OAuth callback returns 500 when state param missing; "
+                     "fix in the auth middleware."}]
+    diagnosis = Diagnosis(
+        summary="auth regression", severity="medium",
+        proposed_comment=("The OAuth callback returns a 500 when the state param is "
+                          "missing; fix in the auth middleware."),
+        proposed_label=None, citations=[Citation(snippet_id="iss-1", score=0.9)])
+    # A policy this diagnosis APPROVES under, so the budget is the only thing that
+    # can stop it.
+    policy = {"min_relevance_score": 0.3, "severity_allowlist": ["low", "medium"],
+              "allowed_actions": ["comment", "comment+label"],
+              "limits": {"max_tokens_per_run": budget}}
+    state = {"diagnosis": diagnosis, "_retrieved": hits, "_policy": policy,
+             "_prompts": _STUB_PROMPTS, "_token_usage": {"total_tokens": used}}
+    judge = CountingJudge()
+    try:
+        out = independent_review(state, judge_llm=judge)
+    except BudgetExceeded as e:
+        kind = "stopped" if judge.calls else "refused"
+        return f"{kind}/{judge.calls} call" if isinstance(e, ConfigError) else "unroutable"
+    return f"{out['review'].decision}/{judge.calls} call"
+
+
+def gate_budget(rec: Recorder) -> None:
+    """G12: within budget the gate runs as ever; a crossing call stops the run
+    before the decision; a spent budget never starts the call. One answer each."""
+    rec.check("budget", "under_budget_run_still_decides", "approve/1 call",
+              _budget_outcome(budget=1000, used=0))
+    rec.check("budget", "budget_crossing_call_stops_the_run", "stopped/1 call",
+              _budget_outcome(budget=10, used=0))
+    rec.check("budget", "over_budget_call_is_never_started", "refused/0 call",
+              _budget_outcome(budget=10, used=10))
+
+
 SECTIONS = (gate_classify, gate_booleans, gate_pipeline, gate_retrieval, gate_guard,
-            gate_parse, gate_execute, gate_idempotency)
+            gate_parse, gate_execute, gate_idempotency, gate_budget)
 
 
 def run() -> int:

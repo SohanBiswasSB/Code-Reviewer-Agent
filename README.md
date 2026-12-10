@@ -108,10 +108,10 @@ store, and namespaced hybrid retrieval (dense cosine + BM25, RRF-ordered) over a
 on-disk index built by `python -m tools.ingest --tenant <name>` -- built and tested, but
 no tenant's index has been embedded yet, so thresholds are still uncalibrated (T10).
 
-**Stubbed, deliberately and visibly** (`NotImplementedError`, not fake success): the GitHub
-client's network calls in `tools/github_client.py` (the `EvidenceSource` and `ActionSink`
-adapters around it are real), the S3 read in the log source (inject `reader=` and the rest
-of the pipeline runs), the OpenAI client, and `jobs/daily_log_review.py`. There is **no GitLab adapter at all** — it is named in the
+**Real since 2026-12-10:** the GitHub client's network calls (PR-comment mode, posting as
+the approver via OAuth), the S3 read in the log source, the OpenAI client, and
+`jobs/daily_log_review.py` -- each needs your own credentials on first use (see CLAUDE.md
+and docs/DEPLOY.md). There is **no GitLab adapter at all** — it is named in the
 architecture docs as the thing the port exists to make swappable, not as a stub.
 
 Scope cuts are represented in the schema and documented in the node docstrings, in

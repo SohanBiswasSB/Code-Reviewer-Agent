@@ -34,8 +34,10 @@ and, separately, approve for: `/run` checks the body's tenant, `/approve` and
 `/runs/{id}` the paused run's own tenant (403). `requested_by` / `decided_by` reach
 the audit record. Credentials: the `env` CredentialProvider resolves
 `codebase.credentials.<kind> = "env:NAME"` (the policy schema refuses a raw token);
-the approver's token still wins. Still: TLS in front (bearer keys travel in headers),
-and the GitHub OAuth callback for approver tokens is not built.
+the approver's token still wins. The GitHub OAuth flow is built (2026-12-10:
+`/v1/auth/github/start` + `/callback`, signed single-use state, token stored on the paused
+run, only the linker may approve the post). Still: TLS in front (bearer keys and the
+OAuth exchange travel over it).
 
 ### G4. Log surface can't feed raw logs to an LLM  → detectors not wired
 A day of logs is ~2M lines. The `Detector` port exists but nothing uses it. Without a
@@ -114,8 +116,10 @@ other code (prepush, codebase) are validated by that code.
 - **G12.** No cost/token budget or per-tenant rate limiting → runaway cost; add budgets + limits.
   **PARTLY DONE 2026-12-10:** per-tenant `limits.runs_per_hour/day` (in the surface block)
   enforced in resolve_tenant (`QuotaExceeded` -> 429 + Retry-After), and a per-caller API
-  rate limit (`CRA_API_RATE_PER_MIN`, default 30, per process). Still open: per-run token
-  budgets; a run paused at the gate counts only once answered.
+  rate limit (`CRA_API_RATE_PER_MIN`, default 30, per process). **DONE** with
+  `limits.max_tokens_per_run` (a spent budget never starts a call; the crossing call
+  escalates; `token_usage` in the audit record). Remaining caveat: a run paused at the
+  gate counts toward the run quota only once answered.
 - **G13.** No human-notification channel (Slack/email) + no approver authZ (who may approve
   for tenant A?) → add a `Notifier` port + approval authorization. *(Notifier port added.)*
   **DONE 2026-12-10:** a separate approve permission per key, checked against the paused

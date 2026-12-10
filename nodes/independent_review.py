@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 
 import config
+from nodes._budget import after_call, before_call
 from nodes._render import render_checklist, render_for_judge, render_review
 from nodes._surface import active_surface, evidence_as_dict
 from schemas.diagnosis import ReviewResult
@@ -145,9 +146,17 @@ def effective_gates(pol: dict) -> dict:
     }
 
 
-def _judge(state: dict, diag, retrieved_list: list[dict], judge_llm) -> tuple[str, dict]:
+def _judge(state: dict, diag, retrieved_list: list[dict],
+           judge_llm) -> tuple[str, dict, dict]:
     """Step 1: the judge EXPLAINS -- free text only, from a fresh call that never
-    saw the diagnosis model's reasoning. Returns (reasoning, guard report).
+    saw the diagnosis model's reasoning. Returns (reasoning, guard report, token
+    usage).
+
+    The G12 token budget is checked around the call and nowhere else in this
+    node (nodes/_budget.py): a spent budget means the call is never started, a
+    call that crosses it stops the run here -- before `_decide`, so an
+    over-budget run is never judged, never approved, and escalates through the
+    graph's failure edge. The four booleans are untouched (invariant 1).
 
     Resolved from config like every other provider (see generate_diagnosis for
     why this was not the case until 2026-09-11). Offline callers set
@@ -172,7 +181,9 @@ def _judge(state: dict, diag, retrieved_list: list[dict], judge_llm) -> tuple[st
     # up, and invariant 6 says the report reaches state and the audit record.
     judge_turn, judge_guard = render_for_judge(
         diag, retrieved_list, tenant=state.get("tenant") or "_default")
-    return judge_llm.complete(system, judge_turn), judge_guard
+    before_call(state, "judge")
+    reasoning = judge_llm.complete(system, judge_turn)
+    return reasoning, judge_guard, after_call(state, "judge", judge_llm)
 
 
 def _bar_for(hit: dict, bars: dict) -> float:
@@ -286,9 +297,10 @@ def independent_review(state: dict, judge_llm=None, entailer=None) -> dict:
 
     Reads `diagnosis`, `_retrieved`, `evidence`, `_checks`, the pinned `_policy`
     and `_prompts["judge"]`. Writes `review` (the booleans, `failures` and the
-    judge's `reasoning`) and the judge's half of `_guard`; on `approve` only,
-    also `proposed_action`, built once here and posted verbatim (invariant 4).
-    `judge_llm` and `entailer` are injectable for tests.
+    judge's `reasoning`), the judge's half of `_guard` and `_token_usage`
+    (G12); on `approve` only, also `proposed_action`, built once here and posted
+    verbatim (invariant 4). Raises BudgetExceeded when the tenant's token budget
+    is spent (see `_judge`). `judge_llm` and `entailer` are injectable for tests.
     """
     diag = state["diagnosis"]
     # The Retriever PORT returns dicts, so that is the only shape a node ever sees.
@@ -296,14 +308,14 @@ def independent_review(state: dict, judge_llm=None, entailer=None) -> dict:
     # The TENANT'S thresholds and allowlists, with module defaults for offline eval.
     bars = effective_gates(state.get("_policy") or {})
 
-    reasoning, judge_guard = _judge(state, diag, retrieved_list, judge_llm)
+    reasoning, judge_guard, usage = _judge(state, diag, retrieved_list, judge_llm)
     booleans, failures, action_type = _decide(state, diag, retrieved_list, bars, entailer)
     # The text that will be posted: comment AND findings, rendered once -- the
     # same comment and findings `_decide` just judged, each as its own claim.
     review_text = render_review(diag)
 
     review = ReviewResult(reasoning=reasoning, failures=failures, **booleans)
-    out = {"review": review,
+    out = {"review": review, "_token_usage": usage,
            "_guard": {**(state.get("_guard") or {}), "judge": judge_guard}}
     if review.decision == "approve":
         out["proposed_action"] = _approved_action(state, diag, action_type, review_text)
