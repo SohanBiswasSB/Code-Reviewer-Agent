@@ -28,11 +28,13 @@ langgraph==1.2.11
 langgraph-checkpoint==4.2.0        # the serialiser lives here; see the note above
 langgraph-checkpoint-postgres==3.1.2   # AsyncPostgresSaver: durable paused runs (never SQLite/file)
 psycopg-binary==3.3.5                  # bundles libpq: app/deps.py imports the Postgres saver at top level
+psycopg-pool==3.3.1                    # app/deps.py: the checkpointer's pool (reconnects after a Postgres restart)
 fastapi==0.141.1
 uvicorn[standard]==0.52.4
 pydantic==2.13.5                  # schemas/ are Pydantic v2 models (T11)
 httpx==0.28.1                     # tools/github_client.py
 boto3==1.43.91                    # adapters/source_s3logs.py (log_review surface)
+filelock==3.32.6                  # app/run_lock.py: one run at a time per machine (T29)
 
 # Imported at MODULE level by adapters (embed_lmstudio, vector_index_local), and
 # `import config` imports every adapter -- so the graph, the API and the gate

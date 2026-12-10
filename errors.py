@@ -58,6 +58,32 @@ class StorageError(ReviewerError, OSError):
     """A durable store (index, audit, trace) is unreadable, corrupt or mismatched."""
 
 
+class RunLockBusy(ReviewerError, TimeoutError):
+    """Another run holds this machine's run lock past the caller's wait (T29).
+
+    The message names the holder. A TimeoutError, not a ProviderError: nothing
+    failed, the machine is busy, and the same call succeeds once the holder ends.
+    """
+
+
+class QuotaExceeded(ReviewerError, PermissionError):
+    """A tenant's run quota (`limits` in its policy) is spent for now (G12).
+
+    A PermissionError because it is the same kind of refusal as a surface the
+    tenant has not enabled: the tenant's own policy says no, before any evidence
+    is fetched or any model called. Its own class because the answer differs --
+    that one is permanent (HTTP 403), this one lapses: `retry_after_s` says when
+    the oldest counted run leaves the window, and the API answers 429 with
+    Retry-After.
+    """
+
+    # A default, so the exception still survives a copy or pickle (which rebuilds
+    # it from `args` alone) instead of failing in the middle of reporting it.
+    def __init__(self, message: str, retry_after_s: int = 60):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
 class IndexMismatchError(StorageError, ValueError):
     """An index was built by a different embedder than the one about to query it."""
 

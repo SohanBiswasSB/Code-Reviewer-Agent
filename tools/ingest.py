@@ -33,6 +33,7 @@ key embedded once stays retrievable and quotable until the index is rebuilt.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import pathlib
 import sys
@@ -42,6 +43,7 @@ from dataclasses import dataclass
 import config
 from app.activity import WARNING, ActivityLogger, capture_library_logs, log_event
 from app.live import IngestProgress
+from app.run_lock import run_cli, run_lock
 from tools.bm25 import BM25
 from tools.bm25 import FILE as BM25_FILE
 from tools.chunk_text import embed_text
@@ -200,7 +202,10 @@ def run(job: IngestJob) -> int:
     # sys.exception() returns it rather than any outer one.
     done = False
     try:
-        code = _logged_build(live, job, target)
+        # Embedding a codebase loads the model server for minutes: one run at a
+        # time (T29). A dry run only chunks and redacts, so it needs no lock.
+        with contextlib.nullcontext() if job.dry_run else run_lock(f"ingest {job.tenant}"):
+            code = _logged_build(live, job, target)
         done = True
         return code
     finally:
@@ -352,8 +357,8 @@ def main() -> None:
                     help="chunk and redact, but do not embed or write")
     args = ap.parse_args()
     capture_library_logs()
-    raise SystemExit(build(args.tenant, args.include, args.dry_run, args.limit,
-                           surface=args.surface, root_override=args.root))
+    raise SystemExit(run_cli(build, args.tenant, args.include, args.dry_run, args.limit,
+                             surface=args.surface, root_override=args.root))
 
 
 if __name__ == "__main__":

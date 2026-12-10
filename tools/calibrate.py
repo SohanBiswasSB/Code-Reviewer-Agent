@@ -63,6 +63,7 @@ from adapters.audit_jsonl import iter_records
 from adapters.rerank_cross_encoder import passage_text
 from adapters.retriever_indexed import RERANK_CANDIDATES, IndexedRetriever
 from app.live import JobProgress
+from app.run_lock import run_cli, run_lock
 from nodes.generate_diagnosis import PER_QUERY_K
 from nodes.independent_review import effective_gates, entailment_claims
 from schemas.diagnosis import Diagnosis
@@ -370,8 +371,12 @@ def main() -> int:
                       unit="reviews" if args.measure == "entailment" else "queries")
     measured = False
     try:
-        job.phase("measuring")
-        result = _measure(args, job.progress)
+        # One run at a time (T29): a calibration beside a review batch is what
+        # crashed LM Studio on 2026-11-17. The page says why it is not moving.
+        job.phase("waiting for the run lock")
+        with run_lock(f"calibrate {args.measure} {args.tenant}"):
+            job.phase("measuring")
+            result = _measure(args, job.progress)
         measured = True
     finally:
         # The job's end is recorded on EVERY exit, the failure with its reason,
@@ -392,4 +397,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cli(main))
