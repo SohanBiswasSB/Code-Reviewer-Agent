@@ -58,6 +58,12 @@ class ApproveRequestV1(StrictModelV1):
     approved: StrictBool
 
 
+class GitHubLinkRequestV1(StrictModelV1):
+    """POST /v1/auth/github/start: which paused run the approver is linking GitHub to."""
+
+    thread_id: str = Field(min_length=1)
+
+
 # -- responses -------------------------------------------------------------------
 class HealthV1(BaseModel):
     """GET /healthz: the process answers."""
@@ -179,3 +185,30 @@ class RunStatusV1(BaseModel):
     awaiting_approval: bool
     policy_version: str | None = None
     proposed_action: dict[str, Any] | None = None
+
+
+class GitHubLinkStartV1(BaseModel):
+    """POST /v1/auth/github/start: where to send the approver's browser.
+
+    `authorize_url` carries a signed, single-use state that expires at
+    `expires_at` (ISO 8601, UTC); `scope` is what GitHub will ask the approver
+    to grant. Never a token.
+    """
+
+    thread_id: str
+    authorize_url: str
+    expires_at: str
+    scope: str
+
+
+class GitHubLinkedV1(BaseModel):
+    """GET /v1/auth/github/callback: the run now posts as `linked_by`'s GitHub identity.
+
+    Deliberately no token, no login and no code: the response is shown in a
+    browser, and its URL bar already held the code.
+    """
+
+    thread_id: str
+    linked: bool
+    linked_by: str
+    scope: str

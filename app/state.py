@@ -34,6 +34,8 @@ class TriageState(TypedDict, total=False):
     thread_id: str              # the resumable identity, mirrored from config so the
                                 # audit record can name the thread a prune job must keep
     github_token: str | None    # the approver's own OAuth token, when present
+    github_token_linked_by: str | None  # the caller whose GitHub identity that token is
+                                # (app/github_oauth.py); only they may approve the post
     requested_by: str | None    # the authenticated API caller that started the run (G3);
                                 # a NAME from the key store, never the key
     decided_by: str | None      # the caller that answered the gate, approve OR deny (G13).
@@ -59,6 +61,9 @@ class TriageState(TypedDict, total=False):
                                 # audit record becomes the leak it prevented.
     diagnosis: Any
     review: Any
+    _token_usage: dict          # G12: model tokens this run spent, per call, against
+                                # limits.max_tokens_per_run (nodes/_budget.py).
+                                # Plain ints and strings: counts, never prompt text
 
     # ── the gate ─────────────────────────────────────────────────────────────
     proposed_action: dict       # built ONCE, posted verbatim, never recomputed

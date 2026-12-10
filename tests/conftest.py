@@ -34,6 +34,28 @@ def _surfaces_registered():
 
 
 @pytest.fixture(autouse=True)
+def _restore_environ():
+    """Every test leaves os.environ exactly as it found it.
+
+    Declared FIRST, so it is set up before and torn down after every other
+    autouse fixture. monkeypatch restores only what monkeypatch set, but the code
+    under test writes os.environ directly on purpose: `app.review.apply_defaults`
+    and precheck's `_prepare` `setdefault` CRA_SOURCE_CODE_REVIEW,
+    CRA_CODEBASE_ROOT and friends, exactly as a CLI should. In a test process
+    those leaked into every later test, so a graph test passed alone and failed
+    after a CLI test -- found twice on 2026-12-10, and the same shape as T28's
+    intermittent failure (an env leak was already found there once).
+    """
+    saved = dict(os.environ)
+    yield
+    for key in set(os.environ) - set(saved):
+        del os.environ[key]
+    for key, value in saved.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
 def _isolate_data_dir(tmp_path, monkeypatch):
     """Never let a test write audit records or reports into the real ./var.
 

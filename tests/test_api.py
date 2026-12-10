@@ -403,9 +403,14 @@ def test_an_approved_run_reports_what_was_written(client, keys):
 # ── read-only routes ─────────────────────────────────────────────────────────
 def test_run_status_and_registered_are_enveloped(client, keys):
     """The read-only endpoints use the envelope too, with the paused step exposed."""
-    use(FakeGraph())
+    use(FakeGraph(snapshot_next=("await_approval",)))
     status = client.get("/v1/runs/t1", headers=auth(keys["runner"])).json()["data"]
-    assert status["awaiting_approval"] is True and status["next"] == ["execute"]
+    assert status["awaiting_approval"] is True and status["next"] == ["await_approval"]
+    # A denied run (or an approved one whose post failed) stops in `execute`: it has
+    # a next step, but no human is being asked anything.
+    use(FakeGraph(snapshot_next=("execute",)))
+    stopped = client.get("/v1/runs/t1", headers=auth(keys["runner"])).json()["data"]
+    assert stopped["awaiting_approval"] is False and stopped["next"] == ["execute"]
     reg = client.get("/v1/registered", headers=auth(keys["outsider"])).json()
     assert reg["success"] is True and "llm" in reg["data"]["selected"]
     assert reg["data"]["selected"]["notifier"] == "log"

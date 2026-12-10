@@ -61,6 +61,13 @@ class PRCommentSink(ActionSink):
         `context["tenant"]` selects that tenant's declared credential (G3); a
         tenant that declares none posts with no credential, as before. Resolved
         here, at write time, so the token never enters state or the record.
+
+        `action["comment"]` goes to GitHub byte for byte (invariant 4). The
+        comment POST is outside the try on purpose: if it fails, nothing was
+        posted and `execute` must see the error -- and if its outcome is unknown
+        (`github_client.PostInDoubt`, a timeout after sending), `execute` keeps
+        the idempotency key pending (G7) so no later run posts it again on a
+        guess. Only the LABEL, after a posted comment, is partial success.
         """
         identity = github_client.acting_token(identity, tenant=(context or {}).get("tenant"))
         result = {"comment": None, "label": None}
@@ -94,9 +101,15 @@ class ReportSink(ActionSink):
 
     **Stores the ANALYSIS, not the logs.** The raw lines already live in S3,
     which is the source of record — copying them into a second store would
-    double the PII surface and buy nothing. Sampled lines should be cited by
-    S3 key + offset once the G4 detect/aggregate/sample pipeline exists; until
-    then a report carries what the diagnosis produced.
+    double the PII surface and buy nothing. The G4 pipeline is real: the
+    `s3logs` source (adapters/source_s3logs.py) streams the day's export
+    through the detectors into a bounded `LogWindow` -- counts, candidates and
+    capped samples, each sample carrying its S3 key (`ref`) and `line_no` -- and
+    `jobs/daily_log_review.py` drives it. Samples are therefore cited by key and
+    line, never copied whole. This sink writes what `execute` hands it: the
+    approved analysis and the diagnosis's citations; `candidates` and `counts`
+    are filled only when the caller's `context` carries them (`execute`'s
+    context does not yet).
 
     Two artefacts per (tenant, date): `.json` to analyse and compare over time,
     `.md` for a human to read. See docs/DATA_STORAGE.md.
@@ -158,7 +171,8 @@ class ReportSink(ActionSink):
             "severity": ctx.get("severity"),
             "analysis": action.get("comment", ""),  # posted VERBATIM, as approved
             "citations": ctx.get("citations") or [],
-            # Populated once G4's detect -> aggregate -> sample stage exists.
+            # From the caller's context when it carries the LogWindow's figures
+            # (see the class docstring); `execute` does not pass them yet.
             "candidates": ctx.get("candidates") or [],
             "counts": ctx.get("counts") or {},
         }
@@ -182,9 +196,9 @@ class ReviewFileSink(ActionSink):
         CRA_SINK_CODE_REVIEW=review_file     (app/review.py sets this for you)
 
     The local counterpart of `pr_comment`, for reviewing a change that has no PR
-    yet -- and the only working write path for code_review while
-    tools/github_client.py is stubbed. Still reached only through `execute`, so
-    it writes only what a human approved, verbatim.
+    yet (tools/github_client.py is real since 2026-12-10, so a PR posts through
+    `pr_comment`). Still reached only through `execute`, so it writes only what
+    a human approved, verbatim.
 
     One file per RUN, never overwritten: the same target reviewed twice is two
     reviews, and replacing the first would erase what was approved the first time.

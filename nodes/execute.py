@@ -109,7 +109,8 @@ def _post_once(ledger, key: idempotency.ActionKey, run_id: str | None, emit) -> 
 
     `begin` raises if the intent cannot be recorded, before anything is sent.
     If the sink raises, the key is released while its exception propagates
-    unchanged (the try/finally done-flag pattern: nothing is caught). If the
+    unchanged (the try/finally done-flag pattern: nothing is caught) -- unless
+    the sink raised ActionInDoubt, which leaves it pending. If the
     post succeeded but `posted` could not be written, the result is still
     returned -- it happened -- and `_idempotency` says the record is missing,
     so the audit record does too.
@@ -122,8 +123,14 @@ def _post_once(ledger, key: idempotency.ActionKey, run_id: str | None, emit) -> 
     finally:
         if not posted:
             exc = sys.exception()
-            ledger.release(key, run_id, f"the sink raised {type(exc).__name__}"
-                           if exc is not None else "the post did not complete")
+            # A sink that cannot say whether its post landed raises ActionInDoubt
+            # (github_client.PostInDoubt: a timeout or 5xx after the request was
+            # sent). Releasing the key then would let the next run post a second
+            # copy, so it stays PENDING and the next attempt refuses until a
+            # human checks the target -- the G7 in-doubt case.
+            if not isinstance(exc, idempotency.ActionInDoubt):
+                ledger.release(key, run_id, f"the sink raised {type(exc).__name__}"
+                               if exc is not None else "the post did not complete")
     error = ledger.complete(key, run_id, result)
     info = {"key": key.digest, "status": "posted", "recorded": error is None}
     if error is not None:
